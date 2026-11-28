@@ -164,12 +164,13 @@ def read_bundle(path: str | os.PathLike[str]) -> BundleFiles:
         (BOUNDARY_KEY, boundary_meta, "onnx-boundary"),
         (SPLIT_KEY, split_meta, "split-auto"),
     ):
-        if meta is not None and not isinstance(meta, dict):
+        present = key in manifest.metadata
+        if present and not isinstance(meta, dict):
             raise BundleIntegrityError(
                 f"{manifest_path}: metadata.{key} must be an object, got {type(meta).__name__}"
             )
         artifact = "boundary" if key == BOUNDARY_KEY else "prefix"
-        if manifest.target != owner and (meta is not None or artifact in manifest.artifacts):
+        if manifest.target != owner and (present or artifact in manifest.artifacts):
             raise BundleIntegrityError(
                 f"{manifest_path}: a target={manifest.target!r} bundle cannot carry "
                 f"metadata.{key} or a {artifact} artifact (only {owner} bundles do)"

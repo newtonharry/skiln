@@ -1811,11 +1811,13 @@ def _f_match(mode: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any],
         x, pat = args
         g = r.g
         text = _string_arg(r, pat, f"str.{mode}")
-        if mode == "contains" and not data[1]:  # a regex pattern
+        regex = mode == "contains" and not data[1]
+        if not regex:
+            x = r.unfold_for(x, [text], f"str.{mode} on a normalised string column")
+        if regex:
             x = r.materialize(x, "a regex str.contains on a normalised string")
             pattern = f"(?s:.*)(?:{_rust_regex(r, text)})(?s:.*)"
         elif x.fold is not None:
-            assert x.fold is not None
             folded = fold_pattern(
                 x.fold,
                 text,

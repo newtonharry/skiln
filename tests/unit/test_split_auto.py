@@ -319,8 +319,19 @@ def test_portable_model_refuses_a_prefix_outside_split_auto(
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("target", ["onnx-strict", "split-auto"])
+def test_portable_model_refuses_a_boundary_spec_outside_onnx_boundary(
+    split_bundle: Path, target: str
+) -> None:
+    model = skiln.load(split_bundle)
+    manifest = dataclasses.replace(model.manifest, target=target)
+    spec = json.dumps({"version": "1.0", "outputs": []})
+    with pytest.raises(BundleIntegrityError, match="only an onnx-boundary"):
+        skiln.PortableModel(model.onnx_bytes, manifest, boundary_json=spec)
+
+
 @pytest.mark.parametrize("key", ["split", "boundary"])
-@pytest.mark.parametrize("value", ["not-a-dict", [1, 2], 3])
+@pytest.mark.parametrize("value", ["not-a-dict", [1, 2], 3, None])
 def test_non_object_split_or_boundary_metadata_is_an_integrity_error(
     split_bundle: Path, tmp_path: Path, key: str, value: Any
 ) -> None:

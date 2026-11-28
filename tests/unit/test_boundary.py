@@ -792,6 +792,50 @@ def test_polars_vocabulary_ops_on_unicode_case_folds_are_lifted() -> None:
     assert expected[:, 0].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0]
 
 
+def _match_flags(needle: str) -> Any:
+    def flags(d: Any) -> Any:
+        low = pl.col("city").str.to_lowercase()
+        return d.select(
+            starts=low.str.starts_with(needle).fill_null(False),
+            ends=low.str.ends_with(needle).fill_null(False),
+            contains=low.str.contains(needle, literal=True).fill_null(False),
+        )
+
+    return flags
+
+
+@pytest.mark.parametrize(
+    ("needle", "probe"),
+    [
+        ("ος", ["ΟΔΟΣ", "ΟΔΟΣ ΑΣ", "Οδοσ", "ΑΣ", None]),
+        ("οδος", ["ΟΔΟΣ", "ΟΔΟΣ ΑΣ", "Οδοσ", "ΑΣ", None]),
+        ("\u1c8a", ["\u1c89abc", "abc\u1c89", "x\u1c89y", "\u1c8a", "abc", None]),
+    ],
+)
+def test_literal_matches_on_unicode_case_folds_are_lifted(
+    needle: str, probe: list[str | None]
+) -> None:
+    df = pl.DataFrame({"city": UNICODE_CITIES * 4})
+    pipe = Pipeline([("f", FunctionTransformer(_match_flags(needle)))]).fit(df)
+    model = skiln.export(pipe, df, target="onnx-boundary", verify="adversarial")
+    assert model.boundary is not None
+    assert model.parity_report is not None and model.parity_report["passed"]
+    frame = pl.DataFrame({"city": probe})
+    expected = pipe.transform(frame).to_numpy().astype(float)
+    assert_close(model.transform(frame), expected, exact=True)
+    assert expected[0, 2] == 1.0  # the folded first probe row contains the needle
+
+
+def test_ascii_literal_matches_on_case_folds_stay_in_onnx() -> None:
+    df = pl.DataFrame({"city": [*UNICODE_CITIES, "Abcd", "XABC"] * 4})
+    pipe = Pipeline([("f", FunctionTransformer(_match_flags("abc")))]).fit(df)
+    model = skiln.export(pipe, df, target="onnx-boundary", verify="adversarial")
+    assert model.boundary is None and "boundary" not in model.manifest.metadata
+    frame = pl.DataFrame({"city": ["ABC", "xAbCx", "\u1c89abc", "ab", None]})
+    expected = pipe.transform(frame).to_numpy().astype(float)
+    assert_close(model.transform(frame), expected, exact=True)
+
+
 def test_a_normalisation_reaching_a_non_vocabulary_step_is_lifted() -> None:
     def norm(d: Any) -> Any:
         return d.with_columns(city=pl.col("city").str.strip_chars().str.to_lowercase())

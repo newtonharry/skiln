@@ -80,12 +80,16 @@ class PortableModel:
         self.manifest = manifest
         self.parity_report = parity_report
         self.providers = tuple(providers)
-        self.boundary_json = boundary_json
-        self.boundary: Any = None if boundary_json is None else _boundary(boundary_json, manifest)
+        if boundary_json is not None and manifest.target != "onnx-boundary":
+            raise BundleIntegrityError(
+                f"only an onnx-boundary bundle has a boundary spec, not target={manifest.target!r}"
+            )
         if prefix is not None and manifest.target != "split-auto":
             raise BundleIntegrityError(
                 f"only a split-auto bundle has a pickled prefix, not target={manifest.target!r}"
             )
+        self.boundary_json = boundary_json
+        self.boundary: Any = None if boundary_json is None else _boundary(boundary_json, manifest)
         self.prefix_bytes = prefix
         self.prefix: Any = None if prefix is None else _unpickle(prefix)
         self._session: Any = None
