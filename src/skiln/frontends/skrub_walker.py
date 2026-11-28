@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from skiln.frontends.frame import Block, ColMeta, Context, Frame, Unsupported
+from skiln.frontends.frame import Block, ColMeta, Context, Frame, Unsupported, check_plain
 from skiln.ir.diagnostics import DiagnosticCode
 from skiln.ir.graph import TIME_UNITS, IRGraph, Value
 from skiln.ir.types import STRING_NULL, DType, Provenance
@@ -175,15 +175,23 @@ def _to_float32(frame: Frame, ctx: Context, name: str) -> Frame:
 
 
 def _clean_null_strings(step: Any, frame: Frame, ctx: Context) -> Frame:
+    """Nulls for skrub's null strings, matched on the column as skrub sees it: a Polars
+    fold is materialised first (``onnx-boundary``) or rejected (``SKL005``). The output is
+    no longer a pure boundary chain of a raw input, so its ``fold`` / ``ingress`` (and
+    ``valid``, now stale) are dropped."""
     g = ctx.graph
-    s = frame.blocks[0].value
+    block = ctx.unfold(frame.blocks[0])
+    check_plain(block)
+    s = block.value
     whitespace = _whitespace(ctx)
     ws_class = "[" + "".join(f"\\x{{{ord(c):x}}}" for c in whitespace) + "]"
     literals = "|".join("".join(f"\\x{{{ord(c):x}}}" for c in v) for v in step.null_strings_ if v)
     pattern = f"{ws_class}*" + (f"|(?:{literals})" if literals else "")
     null = g.op("RegexFullMatch", s, pattern=pattern)
     out = g.op("Where", null, g.scalar(STRING_NULL, DType.STRING), s)
-    return Frame((Block(out, frame.names, frame.discrete, frame.blocks[0].meta),))
+    meta = block.meta_of(0)
+    kept = None if meta is None else ColMeta(polars_dtype=meta.polars_dtype)
+    return Frame((Block(out, block.names, block.discrete, (kept,)),))
 
 
 def _whitespace(ctx: Context) -> str:

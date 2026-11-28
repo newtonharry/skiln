@@ -391,6 +391,29 @@ def fold_exceeds_onnx(fold: Fold, values: Sequence[str]) -> bool:
     )
 
 
+@lru_cache(maxsize=2)
+def _expansions(case: str) -> tuple[str, ...]:
+    """The multi-character lower/upper case mappings (``"ß".upper() == "SS"``, ...)."""
+    return tuple(m for m in _case_sources(case) if len(m) > 1)
+
+
+def fold_straddles(fold: Fold, value: str, mode: str) -> bool:
+    """Whether a ``contains`` / ``starts`` / ``ends`` match of ``value`` on a case-changed
+    column can begin or end inside one raw character's multi-character case mapping
+    (``to_uppercase().str.contains("S")`` on ``"ß"``), which ``fold_pattern`` cannot
+    express: such a fold must be materialised."""
+    if fold.case is None or not value or mode == "full":
+        return False
+    for m in _expansions(fold.case):
+        for k in range(1, len(m)):
+            head, tail = m[:k], m[k:]  # the match ends after ``head`` / begins at ``tail``
+            ends_inside = value.endswith(head) or head.endswith(value)
+            begins_inside = value.startswith(tail) or tail.startswith(value)
+            if (mode != "ends" and ends_inside) or (mode != "starts" and begins_inside):
+                return True
+    return False
+
+
 def fold_match(
     ctx: Context, source: Value, fold: Fold, values: Sequence[str]
 ) -> list[Value | None]:
@@ -1812,17 +1835,20 @@ def _f_match(mode: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any],
         g = r.g
         text = _string_arg(r, pat, f"str.{mode}")
         regex = mode == "contains" and not data[1]
-        if not regex:
+        match_mode = {"contains": "contains", "starts_with": "starts", "ends_with": "ends"}[mode]
+        if not regex and x.fold is not None and fold_straddles(x.fold, text, match_mode):
+            x = r.materialize(
+                x,
+                f"str.{mode}({text!r}) on a case-changed column (a multi-character case "
+                "mapping can straddle the match)",
+            )
+        elif not regex:
             x = r.unfold_for(x, [text], f"str.{mode} on a normalised string column")
         if regex:
             x = r.materialize(x, "a regex str.contains on a normalised string")
             pattern = f"(?s:.*)(?:{_rust_regex(r, text)})(?s:.*)"
         elif x.fold is not None:
-            folded = fold_pattern(
-                x.fold,
-                text,
-                mode={"contains": "contains", "starts_with": "starts", "ends_with": "ends"}[mode],
-            )
+            folded = fold_pattern(x.fold, text, mode=match_mode)
             pattern = folded if folded is not None else "[^\\x{0}-\\x{10ffff}]"
         else:
             lit = _cls_literal(text)

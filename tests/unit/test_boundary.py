@@ -17,11 +17,13 @@ import jsonschema
 import numpy as np
 import polars as pl
 import pytest
+import skrub
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder
+from skrub._clean_null_strings import CleanNullStrings
 
 import skiln
 from skiln import BundleIntegrityError, DiagnosticCode, InputValidationError, Severity
@@ -727,6 +729,10 @@ def test_ops_onnx_already_handles_stay_in_the_graph() -> None:
 
 class Lower:
     @staticmethod
+    def lowercase(d: Any) -> Any:
+        return d.with_columns(city=pl.col("city").str.to_lowercase())
+
+    @staticmethod
     def city(d: Any) -> Any:
         return d.with_columns(city=pl.col("city").str.strip_chars().str.to_lowercase())
 
@@ -834,6 +840,92 @@ def test_ascii_literal_matches_on_case_folds_stay_in_onnx() -> None:
     frame = pl.DataFrame({"city": ["ABC", "xAbCx", "\u1c89abc", "ab", None]})
     expected = pipe.transform(frame).to_numpy().astype(float)
     assert_close(model.transform(frame), expected, exact=True)
+
+
+def _lower_table_vectorizer(cities: list[str]) -> tuple[Pipeline, pl.DataFrame]:
+    df = pl.DataFrame({"city": cities * 5})
+    pipe = Pipeline(
+        [("f", FunctionTransformer(Lower.lowercase)), ("tv", skrub.TableVectorizer())]
+    ).fit(df)
+    return pipe, df
+
+
+@pytest.mark.parametrize(
+    ("cities", "probe", "null_rows"),
+    [
+        # "NA" is one of skrub's null strings, but it is lowercased to "na" first
+        (["Paris", "Berlin", "Rome", "na"], ["NA", "na", "n/a", "   ", "PARIS", None], [2, 3, 5]),
+        (
+            ["ΟΔΟΣ", "ΑΣ", "ΒΗΤΑ", "n/a", "   "],
+            ["ΟΔΟΣ", "οδος", "n/a", "   ", "N/A", None],
+            [2, 3, 4, 5],
+        ),
+    ],
+)
+def test_skrub_null_strings_are_matched_after_the_polars_case_fold(
+    cities: list[str], probe: list[str | None], null_rows: list[int]
+) -> None:
+    pipe, df = _lower_table_vectorizer(cities)
+    report = skiln.check(pipe, df, target="onnx-strict", verify="none")
+    assert [e.code for e in report.errors] == [DiagnosticCode.INGRESS_REQUIRES_BOUNDARY]
+    model = skiln.export(pipe, df, target="onnx-boundary", verify="adversarial")
+    assert [o.ops for o in model.boundary.outputs] == [({"op": "to_lowercase"},)]
+    frame = pl.DataFrame({"city": probe})
+    expected = pipe.transform(frame)
+    assert_close(model.transform(frame), expected.to_numpy().astype(float), exact=True)
+    first = expected.columns.index(f"city_{probe[1]}")
+    assert expected.row(0)[first] == 1.0  # the folded first probe row is a known category
+    known = expected.drop("city_None", strict=False)
+    assert [i for i, row in enumerate(known.iter_rows()) if not any(row)] == null_rows
+
+
+def test_boundary_ops_after_skrub_clean_null_strings_fail_closed() -> None:
+    def slice_after(d: Any) -> Any:
+        return d.select(c=pl.col("city").str.slice(0, 2))
+
+    df = pl.DataFrame({"city": ["Paris", "n/a", "  ", "Rome", "Berlin"] * 5})
+    pipe = Pipeline(
+        [
+            ("clean", skrub.ApplyToCols(CleanNullStrings())),
+            ("f", FunctionTransformer(slice_after)),
+            ("oh", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+        ]
+    ).fit(df)
+    report = skiln.check(pipe, df, target="onnx-boundary", verify="none")
+    assert [e.code for e in report.errors] == [DiagnosticCode.INGRESS_REQUIRES_BOUNDARY]
+    assert "split-auto" in (report.errors[0].fix_hint or "")
+
+
+@pytest.mark.parametrize(
+    ("case", "match", "needle", "probe"),
+    [
+        ("upper", "contains", "S", ["ß", "aßb", "s", "x", None]),  # "ß".upper() == "SS"
+        ("upper", "ends_with", "SS", ["ß", "ßx", "Ss", "S", None]),
+        ("lower", "starts_with", "i", ["İ", "İx", "I", "x", None]),  # "İ".lower() == "i̇"
+    ],
+)
+def test_literal_matches_straddling_a_case_expansion_are_lifted(
+    case: str, match: str, needle: str, probe: list[str | None]
+) -> None:
+    def flags(d: Any) -> Any:
+        col = pl.col("city")
+        folded = col.str.to_uppercase() if case == "upper" else col.str.to_lowercase()
+        if match == "contains":
+            hit = folded.str.contains(needle, literal=True)
+        else:
+            hit = getattr(folded.str, match)(needle)
+        return d.select(hit=hit.fill_null(False))
+
+    df = pl.DataFrame({"city": ["ß", "İ", "abc", None, "s"] * 4})
+    pipe = Pipeline([("f", FunctionTransformer(flags))]).fit(df)
+    report = skiln.check(pipe, df, target="onnx-strict", verify="none")
+    assert [e.code for e in report.errors] == [DiagnosticCode.INGRESS_REQUIRES_BOUNDARY]
+    model = skiln.export(pipe, df, target="onnx-boundary", verify="adversarial")
+    assert model.boundary is not None
+    frame = pl.DataFrame({"city": probe})
+    expected = pipe.transform(frame).to_numpy().astype(float)
+    assert_close(model.transform(frame), expected, exact=True)
+    assert expected[0, 0] == 1.0  # the first probe row matches only through the expansion
 
 
 def test_a_normalisation_reaching_a_non_vocabulary_step_is_lifted() -> None:
