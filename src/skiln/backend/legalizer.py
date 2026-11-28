@@ -22,6 +22,7 @@ Lowerings worth knowing about:
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -263,6 +264,14 @@ def _clip(lw: _Lowering, node: IRNode) -> None:
     lo, hi = node.attrs.get("min"), node.attrs.get("max")
     if any(b is not None and np.ndim(b) != 0 for b in (lo, hi)):
         raise _Unsupported("Clip bounds must be scalars")
+    for b in (lo, hi):
+        if b is None:
+            continue
+        number = isinstance(b, int | float | np.integer | np.floating)
+        if isinstance(b, bool | np.bool_) or not number:
+            raise _Unsupported(f"Clip bound {b!r} is not a number")
+        if math.isnan(float(b)):
+            raise _Unsupported("Clip bounds must not be NaN")
     bounds = [None if b is None else lw.const(b, x.dtype) for b in (lo, hi)]
     lw.emit("Clip", [x, *bounds], out=out)
 

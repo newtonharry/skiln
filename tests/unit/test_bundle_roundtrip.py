@@ -233,7 +233,8 @@ def test_serving_load_imports_no_compiler_stack(
         import skiln
         model = skiln.load({str(bundle)!r}, providers=["CPUExecutionProvider"])
         print(model.predict(np.ones((2, 2))).tolist())
-        banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub"}}
+        banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub",
+                   "scipy", "treelite"}}
         print(sorted(m for m in sys.modules if m.split(".")[0] in banned))
         """
     )
@@ -271,7 +272,7 @@ def test_exported_bundle_serves_without_compiler_stack(tmp_path: Path) -> None:
         model = skiln.load({str(bundle)!r})
         X = {{"km": np.array({df["km"].iloc[:3].tolist()!r}), "state": np.array({df["state"].iloc[:3].tolist()!r}, dtype=object)}}
         print(model.predict(X).tolist())
-        banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub", "scipy"}}
+        banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub", "scipy", "treelite"}}
         print(sorted(m for m in sys.modules if m.split(".")[0] in banned))
         """  # noqa: E501
     )

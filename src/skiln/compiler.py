@@ -62,27 +62,31 @@ def _schema_inputs(graph: IRGraph, schema: InputSchema, ctx: Context) -> Frame:
     return Frame(tuple(blocks))
 
 
-def compile_pipeline(
-    pipeline: Any,
-    sample: Any,
-    *,
-    target: TargetTier,
-    precision: Precision,
-    verify: str,
-    atol: float,
-    rtol: float,
-) -> Compiled:
-    """Compile and (unless ``verify == "none"``) verify; never raises for portability issues."""
+@dataclass
+class Built:
+    """An unverified compile: the model (if every step compiled) and how to compare it."""
+
+    diagnostics: list[Diagnostic]
+    model: PortableModel | None = None
+    transform_discrete: tuple[bool, ...] = ()
+    hard_proba: bool = False
+
+
+def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precision) -> Built:
+    """Compile without parity verification; never raises for portability issues.
+
+    ``model`` is ``None`` when any diagnostic is an error. The verifier's step bisector
+    uses this to recompile pipeline prefixes.
+    """
     diagnostics: list[Diagnostic] = []
 
-    def done(model: PortableModel | None = None) -> Compiled:
-        report = PortabilityReport(target, tuple(diagnostics), precision)
-        return Compiled(report, model if report.ok else None)
+    def failed() -> Built:
+        return Built(diagnostics)
 
     schema, schema_diags = infer_schema(sample, pipeline, precision)
     diagnostics += schema_diags
     if schema is None:
-        return done()
+        return failed()
     ftype = DType.FLOAT32 if precision == "float32" else DType.FLOAT64
     graph = IRGraph()
     ctx = Context(graph, ftype, diagnostics)
@@ -90,10 +94,10 @@ def compile_pipeline(
     try:
         out = compile_step(pipeline, frame, ctx)
     except AlreadyReported:
-        return done()
+        return failed()
     except Unsupported as exc:
         diagnostics.append(exc.diagnostic())
-        return done()
+        return failed()
 
     task: Task = (
         "transform"
@@ -113,14 +117,14 @@ def compile_pipeline(
                 "rename the column(s)",
             )
         )
-        return done()
+        return failed()
     output_schema, classes, hard_proba, discrete = _wire_outputs(graph, out, ctx)
     if not PortabilityReport(target, tuple(diagnostics)).ok:
-        return done()
+        return failed()
     legal, legal_diags = legalize(graph, target)
     diagnostics += legal_diags
     if not PortabilityReport(target, tuple(diagnostics)).ok:
-        return done()
+        return failed()
     onnx_bytes, opsets = emit(legal)
     manifest = BundleManifest(
         input_schema=schema,
@@ -132,21 +136,38 @@ def compile_pipeline(
         classes=classes,
         metadata=_metadata(pipeline, hard_proba),
     )
-    model = PortableModel(onnx_bytes, manifest)
-    if verify != "none":
+    return Built(diagnostics, PortableModel(onnx_bytes, manifest), discrete, hard_proba)
+
+
+def compile_pipeline(
+    pipeline: Any,
+    sample: Any,
+    *,
+    target: TargetTier,
+    precision: Precision,
+    verify: str,
+    atol: float,
+    rtol: float,
+) -> Compiled:
+    """Compile and (unless ``verify == "none"``) verify; never raises for portability issues."""
+    built = build(pipeline, sample, target=target, precision=precision)
+    diagnostics = built.diagnostics
+    model = built.model
+    if model is not None and verify != "none":
         parity, parity_diags = run_parity(
             pipeline,
             model,
             sample,
-            transform_discrete=discrete,
-            hard_proba=hard_proba,
+            transform_discrete=built.transform_discrete,
+            hard_proba=built.hard_proba,
             mode=verify,
             atol=atol,
             rtol=rtol,
         )
         model.parity_report = parity
         diagnostics += parity_diags
-    return done(model)
+    report = PortabilityReport(target, tuple(diagnostics), precision)
+    return Compiled(report, model if report.ok else None)
 
 
 def _wire_outputs(

@@ -1,0 +1,678 @@
+"""Deterministic white-box adversarial rows for ``verify="adversarial"``.
+
+Every probe row is a real sample row with one column replaced by a probe value, so a
+failing row points at one column. Probes come from two places:
+
+- **Columns** (``X_sample`` + ``InputSchema``): NaN, +-inf, -0.0/0.0, sample min/max/
+  quantiles, values far outside the sample range, 1e-12 and 1e12 for floats; min/max,
+  0, +-1 and int32/int64-scale values for integers; True/False for booleans; seen,
+  unseen (``"__skiln_unseen__"``), empty, padded (``"  val\\t"``), re-cased and null
+  strings.
+- **The fitted pipeline** (white box): every tree split threshold ``t`` as ``t +- 1e-12``,
+  ``nextafter(t, +-inf)``, ``t`` and, for trees that compare float32 X, the float32
+  values on either side of ``t``; NaN on every split feature; encoder categories
+  (including infrequent ones), ``KBinsDiscretizer`` edges, ``SplineTransformer`` knots
+  and out-of-range values, ``Binarizer`` thresholds, ``MinMaxScaler`` data range and
+  near-zero values for ``PowerTransformer``. Thresholds are mapped back to raw input
+  columns through column selection, imputers and affine scalers; a threshold behind a
+  non-linear step is not probed.
+
+Structural rows add an all-null row, all-True/all-False booleans and an exact duplicate.
+The row budget is fixed (about 120 rows) and the choice of base rows uses a fixed seed,
+so the same pipeline and sample always produce the same batch.
+
+``in_domain`` then drops rows the fitted pipeline itself rejects (e.g. NaN without an
+imputer, unknown categories with ``handle_unknown="error"``, Box-Cox on ``x <= 0``):
+those are outside the model's domain, not parity failures.
+"""
+
+from __future__ import annotations
+
+import math
+import warnings
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from skiln.ir.schema import is_pandas, is_polars
+from skiln.ir.types import DType, InputSchema
+from skiln.verify.batch import build, cells, n_rows, take
+
+SEED = 2026
+COLUMN_BUDGET = 56
+WHITE_BOX_BUDGET = 56
+MAX_BASE_ROWS = 32
+EPS = 1e-12
+UNSEEN = "__skiln_unseen__"
+_INT32 = np.iinfo(np.int32)
+_INT64 = np.iinfo(np.int64)
+_FLOAT32_TREES = frozenset(
+    {
+        "DecisionTreeRegressor",
+        "DecisionTreeClassifier",
+        "ExtraTreeRegressor",
+        "ExtraTreeClassifier",
+        "RandomForestRegressor",
+        "RandomForestClassifier",
+        "ExtraTreesRegressor",
+        "ExtraTreesClassifier",
+        "GradientBoostingRegressor",
+        "GradientBoostingClassifier",
+    }
+)
+_HIST_TREES = frozenset({"HistGradientBoostingRegressor", "HistGradientBoostingClassifier"})
+
+
+@dataclass(frozen=True)
+class Probe:
+    col: int
+    value: Any
+    kind: str
+
+
+@dataclass
+class FuzzBatch:
+    rows: Any
+    """The probe rows, in the sample's container type and column dtypes."""
+    kinds: list[str]
+    """The probe kind of each row (``"nan"``, ``"threshold"``, ``"unseen"``, ...)."""
+    white_box_error: str | None = None
+    """Why white-box probes are missing, if harvesting the fitted pipeline failed."""
+
+    @property
+    def n_rows(self) -> int:
+        return len(self.kinds)
+
+
+@contextmanager
+def quiet() -> Iterator[None]:
+    """Probe values legitimately overflow, divide by zero and trigger sklearn warnings."""
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore")
+        yield
+
+
+# ============================================================================ columns
+
+
+@dataclass(frozen=True)
+class _Column:
+    kind: str
+    """``f`` float, ``i`` integer, ``b`` boolean, ``s`` string."""
+    nullable: bool
+    null: Any
+    lo: int
+    hi: int
+    """Integer bounds of the column's own dtype (``i`` only)."""
+    values: np.ndarray[Any, Any]
+    """The non-null sample values."""
+
+
+def _native(sample: Any, name: str, j: int) -> tuple[Any, list[Any]]:
+    """The column's native dtype and its values as Python objects."""
+    if is_pandas(sample):
+        series = sample[name]
+        return series.dtype, list(series.astype(object))
+    if is_polars(sample):
+        series = sample[name]
+        return series.dtype, series.to_list()
+    arr = np.asarray(sample)
+    return arr.dtype, list(arr[:, j])
+
+
+def _is_null(v: Any) -> bool:
+    if v is None or type(v).__name__ == "NAType":
+        return True
+    return isinstance(v, float | np.floating) and math.isnan(v)
+
+
+def _int_bounds(dtype: Any) -> tuple[int, int]:
+    name = str(getattr(dtype, "numpy_dtype", dtype))
+    name = {"UInt8": "uint8", "UInt16": "uint16", "UInt32": "uint32", "UInt64": "uint64"}.get(
+        name, name.lower()
+    )
+    try:
+        info = np.iinfo(np.dtype(name))
+    except TypeError:
+        info = _INT64
+    return max(int(info.min), int(_INT64.min)), min(int(info.max), int(_INT64.max))
+
+
+def _columns(sample: Any, schema: InputSchema) -> list[_Column]:
+    out = []
+    for j, col in enumerate(schema.columns):
+        dtype, raw = _native(sample, col.name, j)
+        present = [v for v in raw if not _is_null(v)]
+        dname = str(dtype)
+        null: Any = math.nan
+        if col.dtype is DType.STRING:
+            kind = "s"
+            nullable = col.nullable and not (isinstance(dtype, np.dtype) and dtype.kind == "U")
+            nulls = [v for v in raw if _is_null(v)]
+            if is_polars(sample) or any(v is None for v in nulls):
+                null = None  # match the null representation the pipeline was fitted on
+        elif col.dtype is DType.BOOL:
+            kind, nullable = "b", False
+        elif col.dtype in (DType.INT64, DType.INT32):
+            kind, nullable = "i", False
+        elif dname.startswith(("Int", "UInt")) and not dname.startswith("Interval"):
+            kind, nullable, null = "i", True, None  # nullable pandas/polars integers
+        elif dname in ("boolean", "Boolean"):
+            kind, nullable, null = "b", True, None
+        else:
+            kind, nullable = "f", True
+        lo, hi = _int_bounds(dtype) if kind == "i" else (0, 0)
+        values = np.empty(len(present), dtype=object)
+        values[:] = present
+        out.append(_Column(kind, nullable, null, lo, hi, values))
+    return out
+
+
+def _float_stats(values: np.ndarray[Any, Any]) -> tuple[float, float, float, float, float]:
+    finite = np.array([float(v) for v in values], dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if not len(finite):
+        return 0.0, 1.0, 0.5, 0.25, 0.75
+    q = np.quantile(finite, [0.0, 1.0, 0.5, 0.25, 0.75])
+    return float(q[0]), float(q[1]), float(q[2]), float(q[3]), float(q[4])
+
+
+def _column_probes(j: int, col: _Column) -> list[Probe]:
+    """Probes for column ``j``, most important first (the budget keeps a prefix)."""
+    vals: list[tuple[Any, str]] = []
+    if col.nullable:
+        vals.append((col.null, "null" if col.kind != "f" else "nan"))
+    if col.kind == "f":
+        lo, hi, med, q1, q3 = _float_stats(col.values)
+        span = max(hi - lo, 1.0)
+        vals += [
+            (math.inf, "inf"), (-math.inf, "-inf"), (lo, "min"), (hi, "max"),
+            (lo - 10 * span, "below_range"), (hi + 10 * span, "above_range"),
+            (-0.0, "-0.0"), (0.0, "zero"), (med, "median"), (EPS, "tiny"),
+            (q1, "q25"), (q3, "q75"), (1e12, "huge"), (-1e12, "-huge"), (-EPS, "-tiny"),
+        ]  # fmt: skip
+    elif col.kind == "i":
+        ints = [int(v) for v in col.values]
+        lo, hi = (min(ints), max(ints)) if ints else (0, 1)
+        med = int(np.median(ints)) if ints else 0
+        vals += [
+            (lo, "min"), (hi, "max"), (0, "zero"), (-1, "-one"), (1, "one"), (med, "median"),
+            (int(_INT32.max), "int32_max"), (int(_INT32.min), "int32_min"),
+            (2**53 + 1, "beyond_2_53"), (col.hi, "dtype_max"), (col.lo, "dtype_min"),
+        ]  # fmt: skip
+        vals = [(v, k) for v, k in vals if v is None or col.lo <= v <= col.hi]
+    elif col.kind == "b":
+        vals += [(True, "true"), (False, "false")]
+    else:
+        counts = Counter(str(v) for v in col.values)
+        seen = [v for v, _ in counts.most_common(4)]
+        vals += [(UNSEEN, "unseen"), ("", "empty")]
+        if seen:
+            top = seen[0]
+            recased = top.upper() if top.upper() != top else top.lower()
+            vals += [(f"  {top}\t", "whitespace"), (recased, "case")]
+        vals += [(v, "seen") for v in seen]
+    return _dedupe([Probe(j, v, k) for v, k in vals])
+
+
+def _dedupe(probes: list[Probe]) -> list[Probe]:
+    seen: set[tuple[int, str]] = set()
+    out = []
+    for p in probes:
+        key = (p.col, repr(p.value) if not isinstance(p.value, float) else repr(float(p.value)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _round_robin(sources: list[list[Probe]], budget: int) -> list[Probe]:
+    """Take one probe from each source in turn until ``budget`` probes are taken."""
+    out: list[Probe] = []
+    seen: set[tuple[int, str]] = set()
+    rank = 0
+    while len(out) < budget and any(rank < len(s) for s in sources):
+        for source in sources:
+            if rank < len(source) and len(out) < budget:
+                p = source[rank]
+                key = (p.col, repr(p.value))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(p)
+        rank += 1
+    return out
+
+
+# ============================================================================ white box
+
+
+@dataclass(frozen=True)
+class _Affine:
+    """A pipeline feature equal to ``a * raw[col] + b``."""
+
+    col: int
+    a: float = 1.0
+    b: float = 0.0
+
+    def then(self, a: float, b: float) -> _Affine | None:
+        a2, b2 = a * self.a, a * self.b + b
+        return _Affine(self.col, a2, b2) if math.isfinite(a2) and math.isfinite(b2) else None
+
+    def raw(self, feature_value: float) -> float | None:
+        """The raw input value that maps to ``feature_value``."""
+        if self.a == 0:
+            return None
+        with np.errstate(all="ignore"):
+            v = (float(feature_value) - self.b) / self.a
+        return v if math.isfinite(v) else None
+
+
+FeatureMap = list[_Affine | None] | None
+"""Per pipeline feature, how it derives from a raw column; ``None`` if unknown."""
+
+
+class _Harvest:
+    def __init__(self, columns: list[_Column]) -> None:
+        self.columns = columns
+        self.sources: list[list[Probe]] = []
+
+    def numeric(
+        self, aff: _Affine | None, feature_values: Sequence[float], kind: str
+    ) -> list[Probe]:
+        """Probes at raw values mapping to ``feature_values`` through ``aff``."""
+        if aff is None:
+            return []
+        col = self.columns[aff.col]
+        out: list[Probe] = []
+        for fv in feature_values:
+            raw = aff.raw(fv)
+            if raw is None:
+                continue
+            if col.kind == "f":
+                out.append(Probe(aff.col, raw, kind))
+            elif col.kind == "i":  # integer decision points either side of the value
+                for v in {math.floor(raw), math.ceil(raw)}:
+                    if col.lo <= v <= col.hi:
+                        out.append(Probe(aff.col, int(v), kind))
+        return out
+
+    def nan(self, aff: _Affine | None) -> list[Probe]:
+        if aff is None or not self.columns[aff.col].nullable:
+            return []
+        col = self.columns[aff.col]
+        return [Probe(aff.col, col.null, "nan" if col.kind == "f" else "null")]
+
+    def add(self, probes: list[Probe]) -> None:
+        if probes:
+            self.sources.append(_dedupe(probes))
+
+
+def _width(est: Any) -> int | None:
+    try:
+        return len(est.get_feature_names_out())
+    except Exception:  # not every estimator can name its outputs
+        return None
+
+
+def _unknown(est: Any) -> FeatureMap:
+    w = _width(est)
+    return None if w is None else [None] * w
+
+
+def _scaled(in_map: FeatureMap, a: Any, b: Any) -> FeatureMap:
+    if in_map is None:
+        return None
+    a = np.broadcast_to(np.asarray(a, dtype=np.float64), (len(in_map),))
+    b = np.broadcast_to(np.asarray(b, dtype=np.float64), (len(in_map),))
+    return [
+        None if m is None else m.then(float(ai), float(bi))
+        for m, ai, bi in zip(in_map, a, b, strict=True)
+    ]
+
+
+def _safe_div(x: Any) -> np.ndarray[Any, Any]:
+    arr = np.asarray(x, dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        return np.where(arr == 0, 1.0, 1.0 / np.where(arr == 0, 1.0, arr))
+
+
+def _walk(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    """Harvest probes from ``est`` (fed ``in_map``) and return its output feature map."""
+    if est is None or (isinstance(est, str) and est == "passthrough"):
+        return in_map
+    name = type(est).__name__
+    walker = _WALKERS.get(name)
+    if walker is not None:
+        return walker(est, in_map, h)
+    if name in _FLOAT32_TREES or name in _HIST_TREES:
+        _trees(est, in_map, h)
+        return None
+    return _unknown(est)
+
+
+def _pipeline(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    out = in_map
+    for _, step in est.steps:
+        out = _walk(step, out, h)
+    return out
+
+
+def _column_transformer(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    slices = getattr(est, "output_indices_", {})
+    width = max((s.stop for s in slices.values()), default=0)
+    out: list[_Affine | None] = [None] * width
+    weights = est.transformer_weights or {}
+    for name, trans, _ in est.transformers_:
+        if isinstance(trans, str) and trans == "drop":
+            continue
+        indices = list(est._transformer_to_input_indices.get(name, []))
+        if not indices:  # never fitted: scikit-learn skips it
+            continue
+        sub = None if in_map is None else [in_map[i] for i in indices]
+        sub_out = _walk(trans, sub, h)
+        sl = slices.get(name)
+        if sl is None or sub_out is None or len(sub_out) != sl.stop - sl.start:
+            continue
+        if name in weights:
+            sub_out = _scaled(sub_out, weights[name], 0.0)
+            assert sub_out is not None
+        out[sl] = sub_out
+    return out if in_map is not None else None
+
+
+def _feature_union(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    out: list[_Affine | None] = []
+    weights = est.transformer_weights or {}
+    for name, trans in est.transformer_list:
+        if isinstance(trans, str) and trans == "drop":
+            continue
+        sub = _walk(trans, in_map, h)
+        if sub is None:
+            return None
+        if name in weights:
+            sub = _scaled(sub, weights[name], 0.0)
+            assert sub is not None
+        out += sub
+    return out
+
+
+def _transformed_target(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    _walk(est.regressor_, in_map, h)
+    return None
+
+
+def _standard(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    n = len(in_map) if in_map is not None else 0
+    mean = est.mean_ if est.with_mean and est.mean_ is not None else np.zeros(n)
+    inv = _safe_div(est.scale_) if est.with_std and est.scale_ is not None else np.ones(n)
+    return _scaled(in_map, inv, -np.asarray(mean) * inv)
+
+
+def _min_max(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if in_map is not None:
+        for aff, lo, hi in zip(in_map, est.data_min_, est.data_max_, strict=False):
+            h.add(h.numeric(aff, [lo - EPS, lo, hi, hi + EPS], "minmax_range"))
+    return _scaled(in_map, est.scale_, est.min_)
+
+
+def _robust(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    n = len(in_map) if in_map is not None else 0
+    center = est.center_ if est.with_centering else np.zeros(n)
+    inv = _safe_div(est.scale_) if est.with_scaling else np.ones(n)
+    return _scaled(in_map, inv, -np.asarray(center) * inv)
+
+
+def _max_abs(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    return _scaled(in_map, _safe_div(est.scale_), 0.0)
+
+
+def _imputer(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if in_map is None:
+        return _unknown(est)
+    mv = est.missing_values
+    if isinstance(mv, int | float) and not isinstance(mv, bool) and not math.isnan(mv):
+        for aff in in_map:
+            h.add(h.numeric(aff, [float(mv)], "missing_value"))
+    stats = np.asarray(est.statistics_)
+    keep = [
+        est.keep_empty_features or not _is_null(s) for s in stats
+    ]  # dropped all-missing features
+    out: list[_Affine | None] = [m for m, k in zip(in_map, keep, strict=False) if k]
+    if est.add_indicator:
+        out += [None] * len(est.indicator_.features_)
+    return out
+
+
+def _encoder(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if in_map is not None:
+        infrequent = getattr(est, "infrequent_categories_", None) or [None] * len(in_map)
+        for aff, cats, rare in zip(in_map, est.categories_, infrequent, strict=False):
+            if aff is None:
+                continue
+            col = h.columns[aff.col]
+            values = [c for c in cats if not _is_null(c)][:6]
+            values += [c for c in (rare if rare is not None else []) if not _is_null(c)][:4]
+            if col.kind == "s" and aff.a == 1 and aff.b == 0:
+                probes = [Probe(aff.col, str(c), "category") for c in values]
+                if any(_is_null(c) for c in cats):
+                    probes += h.nan(aff)
+                h.add(probes)
+            elif col.kind in "fi":
+                nums = [float(c) for c in values if isinstance(c, int | float | np.number)]
+                h.add(h.numeric(aff, nums, "category") + (h.nan(aff) if col.kind == "f" else []))
+    return _unknown(est)
+
+
+def _kbins(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if in_map is not None:
+        for aff, edges in zip(in_map, est.bin_edges_, strict=False):
+            vals = [
+                v for e in np.asarray(edges, dtype=np.float64)[:8] for v in (e, e - EPS, e + EPS)
+            ]
+            h.add(h.numeric(aff, vals, "bin_edge"))
+    return _unknown(est)
+
+
+def _spline(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if in_map is not None:
+        k = int(est.degree)
+        for aff, spl in zip(in_map, est.bsplines_, strict=False):
+            knots = np.asarray(spl.t, dtype=np.float64)
+            base = knots[k : len(knots) - k] if len(knots) > 2 * k else knots
+            lo, hi = float(base[0]), float(base[-1])
+            span = max(hi - lo, EPS)
+            vals = [lo - EPS, hi + EPS, lo - span, hi + span, lo - 3.5 * span, hi + 3.5 * span]
+            vals += [v for t in base[:8] for v in (t, t - EPS, t + EPS)]
+            h.add(h.numeric(aff, vals, "spline_knot"))
+    return _unknown(est)
+
+
+def _binarizer(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    t = float(est.threshold)
+    for aff in in_map or []:
+        h.add(h.numeric(aff, [t, t - EPS, t + EPS], "binarizer_threshold"))
+    return _unknown(est)
+
+
+def _power(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    if est.method == "box-cox":
+        vals = [EPS, 1e-300, float(np.nextafter(0.0, 1.0)), 0.0, -EPS]
+    else:
+        vals = [0.0, -0.0, EPS, -EPS, 1.0, -1.0]
+    for aff in in_map or []:
+        h.add(h.numeric(aff, vals, "power_domain"))
+    return _unknown(est)
+
+
+def _function(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
+    return in_map if est.func is None else _unknown(est)
+
+
+_WALKERS: dict[str, Callable[[Any, FeatureMap, _Harvest], FeatureMap]] = {
+    "Pipeline": _pipeline,
+    "ColumnTransformer": _column_transformer,
+    "FeatureUnion": _feature_union,
+    "TransformedTargetRegressor": _transformed_target,
+    "StandardScaler": _standard,
+    "MinMaxScaler": _min_max,
+    "RobustScaler": _robust,
+    "MaxAbsScaler": _max_abs,
+    "SimpleImputer": _imputer,
+    "OneHotEncoder": _encoder,
+    "OrdinalEncoder": _encoder,
+    "KBinsDiscretizer": _kbins,
+    "SplineTransformer": _spline,
+    "Binarizer": _binarizer,
+    "PowerTransformer": _power,
+    "FunctionTransformer": _function,
+}
+
+
+def tree_splits(est: Any) -> list[tuple[float, int, float]]:
+    """``(traffic share, feature, threshold)`` of every numeric split, busiest first."""
+    name = type(est).__name__
+    out: list[tuple[float, int, float]] = []
+    if name in _HIST_TREES:
+        for iteration in est._predictors:
+            for predictor in iteration:
+                nodes = predictor.nodes
+                interior = ~nodes["is_leaf"].astype(bool)
+                if "is_categorical" in nodes.dtype.names:
+                    interior &= ~nodes["is_categorical"].astype(bool)
+                total = max(float(nodes["count"][0]), 1.0)
+                for i in np.flatnonzero(interior):
+                    out.append(
+                        (
+                            float(nodes["count"][i]) / total,
+                            int(nodes["feature_idx"][i]),
+                            float(nodes["num_threshold"][i]),
+                        )
+                    )
+    else:
+        members = getattr(est, "estimators_", None)
+        trees = [est] if members is None else list(np.asarray(members, dtype=object).ravel())
+        for member in trees:
+            tree = member.tree_
+            interior = np.flatnonzero(tree.children_left != -1)
+            total = max(float(tree.n_node_samples[0]), 1.0)
+            for i in interior:
+                out.append(
+                    (
+                        float(tree.n_node_samples[i]) / total,
+                        int(tree.feature[i]),
+                        float(tree.threshold[i]),
+                    )
+                )
+    out.sort(key=lambda s: -s[0])
+    return out
+
+
+def threshold_values(t: float, float32_input: bool) -> list[float]:
+    """Feature values around one split threshold ``t``."""
+    vals = [t, float(np.nextafter(t, -np.inf)), float(np.nextafter(t, np.inf))]
+    if float32_input:  # the float32 values either side of t: the real decision points
+        with np.errstate(over="ignore"):
+            t32 = np.float32(t)
+        below = t32 if float(t32) <= t else np.nextafter(t32, np.float32(-np.inf))
+        above = np.nextafter(below, np.float32(np.inf))
+        vals += [float(below), float(above)]
+    return [*vals, t - EPS, t + EPS]
+
+
+def _trees(est: Any, in_map: FeatureMap, h: _Harvest) -> None:
+    if in_map is None:
+        return
+    splits = tree_splits(est)
+    float32_input = type(est).__name__ in _FLOAT32_TREES
+    probes: list[Probe] = []
+    for feature in dict.fromkeys(f for _, f, _ in splits):  # NaN on each split feature
+        if feature < len(in_map):
+            probes += h.nan(in_map[feature])
+    seen: set[tuple[int, float]] = set()
+    for _, feature, t in splits:
+        if (feature, t) in seen or feature >= len(in_map) or len(seen) >= 24:
+            continue
+        seen.add((feature, t))
+        probes += h.numeric(in_map[feature], threshold_values(t, float32_input), "threshold")
+    h.add(probes)
+
+
+# ============================================================================ batch
+
+
+def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEED) -> FuzzBatch:
+    """The adversarial batch for ``pipeline`` (deterministic for a given ``seed``)."""
+    columns = _columns(sample, schema)
+    n_sample = n_rows(sample)
+    n_base = max(1, min(MAX_BASE_ROWS, n_sample))
+    bases = [cells(sample, schema, i) for i in range(n_base)]
+    rng = np.random.default_rng(seed)
+
+    column_sources = [_column_probes(j, c) for j, c in enumerate(columns)]
+    harvest = _Harvest(columns)
+    white_box_error = None
+    try:
+        _walk(pipeline, [_Affine(j) for j in range(len(columns))], harvest)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        # shortcut: an unexpected fitted layout loses the white-box probes (reported in
+        # parity_report["fuzz_white_box_error"]) instead of failing the export
+        white_box_error = f"{type(exc).__name__}: {exc}"
+    probes = _round_robin(column_sources, COLUMN_BUDGET)
+    probes += _round_robin(harvest.sources, WHITE_BOX_BUDGET)
+
+    rows: list[list[Any]] = []
+    kinds: list[str] = []
+    for p in probes:
+        row = list(bases[int(rng.integers(n_base))])
+        row[p.col] = p.value
+        rows.append(row)
+        kinds.append(p.kind)
+    for row, kind in _structural(bases[0], columns):
+        rows.append(row)
+        kinds.append(kind)
+    batch, kept = build(sample, schema, rows)
+    return FuzzBatch(batch, [kinds[i] for i in kept], white_box_error)
+
+
+def _structural(base: list[Any], columns: list[_Column]) -> list[tuple[list[Any], str]]:
+    out = [(list(base), "duplicate"), (list(base), "duplicate")]
+    if any(c.nullable for c in columns):
+        out.append(
+            ([c.null if c.nullable else v for c, v in zip(columns, base, strict=True)], "all_null")
+        )
+    bools = [j for j, c in enumerate(columns) if c.kind == "b"]
+    for value, kind in ((True, "all_true"), (False, "all_false")):
+        if bools:
+            row = list(base)
+            for j in bools:
+                row[j] = value
+            out.append((row, kind))
+    if len(bools) > 1:
+        row = list(base)
+        for k, j in enumerate(bools):
+            row[j] = k % 2 == 0
+        out.append((row, "mixed_bool"))
+    return out
+
+
+def in_domain(run: Callable[[Any], Any], batch: Any) -> list[int]:
+    """Rows of ``batch`` the fitted pipeline accepts (``run`` raises ValueError/TypeError
+    on the others). Tries the whole batch first, then halves of rejected batches."""
+
+    def accepted(rows: list[int]) -> list[int]:
+        try:
+            with quiet():
+                run(take(batch, rows))
+            return rows
+        except (ValueError, TypeError):
+            if len(rows) == 1:
+                return []
+            mid = len(rows) // 2
+            return accepted(rows[:mid]) + accepted(rows[mid:])
+
+    n = n_rows(batch)
+    return accepted(list(range(n))) if n else []

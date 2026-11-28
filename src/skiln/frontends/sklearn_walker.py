@@ -160,19 +160,18 @@ def _branches(
     for name, trans, sub in branches:
         try:
             out = sub if _is_passthrough(trans) else compile_transform(trans, sub, ctx, name)
+            parts.append(_weighted(out, (weights or {}).get(name), ctx))
         except Unsupported as exc:  # keep compiling siblings so check() reports them all
             if not isinstance(exc, AlreadyReported):
                 ctx.diagnostics.append(exc.diagnostic())
             failed = True
-            continue
-        parts.append(_weighted(out, (weights or {}).get(name), ctx))
     if failed:
         raise AlreadyReported()
     return Frame.concat(parts)
 
 
 def _weighted(frame: Frame, weight: float | None, ctx: Context) -> Frame:
-    if weight is None:
+    if weight is None or frame.width == 0:
         return frame
     value = ctx.graph.op("Mul", ctx.matrix(frame), ctx.graph.scalar(float(weight), ctx.ftype))
     return ctx.block(value, frame.names, False)
@@ -263,9 +262,11 @@ def _clip_bound(bound: Any) -> float | None:
             f"np.clip bound {bound!r} is not a scalar",
             "clip each column with its own FunctionTransformer in a ColumnTransformer",
         )
+    if isinstance(bound, str | bytes | np.str_ | np.bytes_):
+        raise Unsupported(f"np.clip bound {bound!r} is not a number")
     try:
         value = float(bound)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise Unsupported(f"np.clip bound {bound!r} is not a number") from exc
     if math.isnan(value):
         raise Unsupported("np.clip with a NaN bound is not supported")
@@ -357,9 +358,11 @@ def _missing_mask(frame: Frame, missing_values: Any, ctx: Context) -> tuple[Valu
     x = ctx.matrix(frame)
     if _is_null(missing_values):
         return x, g.op("IsNaN", x)
+    if isinstance(missing_values, str | bytes | np.str_ | np.bytes_):
+        raise Unsupported(f"missing_values={missing_values!r} cannot match numeric columns")
     try:
         value = float(missing_values)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise Unsupported(
             f"missing_values={missing_values!r} cannot match numeric columns"
         ) from exc

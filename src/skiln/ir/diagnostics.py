@@ -50,9 +50,36 @@ class Diagnostic:
         if self.fix_hint:
             lines.append(f"{indent}fix: {self.fix_hint}")
         if self.counterexample is not None:
-            row = json.dumps(self.counterexample, sort_keys=True, default=repr)
-            lines.append(f"{indent}counterexample: {row}")
+            lines += _format_counterexample(self.counterexample, indent)
         return "\n".join(lines)
+
+
+def _format_counterexample(cx: dict[str, Any], indent: str) -> list[str]:
+    """A flat ``column -> value`` row, or the shrinker's structured counterexample."""
+
+    def dump(x: Any) -> str:
+        return json.dumps(x, sort_keys=True, default=repr)
+
+    if "row" not in cx:
+        return [f"{indent}counterexample: {dump(cx)}"]
+    lines = []
+    if cx.get("first_failing_step"):
+        lines.append(f"{indent}first failing step: {cx['first_failing_step']}")
+    if cx.get("bisection"):
+        lines.append(f"{indent}bisection: {cx['bisection']}")
+    where = f" ({cx['batch']}.{cx['output']})" if "batch" in cx and "output" in cx else ""
+    lines.append(f"{indent}counterexample{where}: 1 row {dump(cx['row'])}")
+    if cx.get("trigger_columns") is not None:
+        lines.append(f"{indent}trigger columns: {dump(cx['trigger_columns'])}")
+    if "expected" in cx:
+        err = cx.get("max_abs_error")
+        lines.append(
+            f"{indent}expected: {dump(cx['expected'])}  actual: {dump(cx['actual'])}"
+            + (f"  max abs err: {err}" if err is not None else "")
+        )
+    if cx.get("reproduces_alone") is False:
+        lines.append(f"{indent}(the row only fails inside its batch)")
+    return lines
 
 
 @dataclass(frozen=True)

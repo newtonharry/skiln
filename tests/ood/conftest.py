@@ -9,6 +9,9 @@ the training range):
    whose scikit-learn values are all integral), ``atol``/``rtol`` on the rest;
 2. the full pipeline: ``predict`` (exact for classifiers) and ``predict_proba``.
 
+Both exports run skiln's own ``verify="adversarial"`` (sample, ``N = 1``, fuzzed rows and
+odd batches) and must pass it.
+
 The comparison here is independent of skiln's own parity report.
 """
 
@@ -71,14 +74,16 @@ def _preprocessing(pipe: Any) -> Any:
 
 def run_ood_parity(pipe: Any, probe: Any) -> list[Parity]:
     prep = _preprocessing(pipe)
-    prep_model = skiln.export(prep, probe, atol=ATOL, rtol=RTOL)
+    prep_model = skiln.export(prep, probe, atol=ATOL, rtol=RTOL, verify="adversarial")
     expected = prep.transform(probe)
     actual = prep_model.transform(probe)
     assert actual.shape[1] == _dense(expected).shape[1], "feature count differs"
     results = [compare("pipe[:-1].transform", expected, actual)]
 
-    model = skiln.export(pipe, probe, atol=ATOL, rtol=RTOL)
-    assert model.parity_report is not None and model.parity_report["passed"]
+    model = skiln.export(pipe, probe, atol=ATOL, rtol=RTOL, verify="adversarial")
+    report = model.parity_report
+    assert report is not None and report["passed"] and report["mode"] == "adversarial"
+    assert report["fuzz_rows_checked"] > 0
     is_classifier = hasattr(pipe, "classes_")
     results.append(
         compare("predict", pipe.predict(probe), model.predict(probe), exact=is_classifier)

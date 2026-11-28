@@ -9,9 +9,10 @@ export is checked for parity against the source pipeline, and anything that cann
 compiled faithfully is reported with the pipeline step it came from and a fix hint.
 The resulting bundle is served with nothing but `onnxruntime` and `numpy`.
 
-> **Status: pre-alpha (Milestone 1).** `skiln.check` and `skiln.export` compile the
-> scikit-learn steps listed below and verify parity on the sample (plus a single-row
-> run). The adversarial fuzzer and the polars frontend come in later milestones; the
+> **Status: pre-alpha (Milestone 2).** `skiln.check` and `skiln.export` compile the
+> scikit-learn steps listed below and verify parity on the sample, a single row and
+> adversarial probe rows; a failure is shrunk to one row and the first diverging
+> pipeline step. The polars frontend comes in a later milestone; the
 > `skiln check`/`export`/`verify` CLI commands are not wired up yet.
 
 ## API preview
@@ -50,6 +51,56 @@ precision:  float64
 opsets:     ai.onnx:21, ai.onnx.ml:5
 ...
 ```
+
+## Parity verification
+
+`verify=` picks what `export`/`check` compare against the source pipeline:
+
+| Mode | Batches |
+| --- | --- |
+| `"adversarial"` (default) | the sample, its first row alone (`N = 1`), about 40-120 fuzzed probe rows, and odd slices of them (`N = 3`, `N = 7`) |
+| `"sample"` | the sample and its first row alone |
+| `"none"` | no parity check (the model is returned unverified) |
+
+The fuzzer is deterministic (fixed seed, fixed row budget). Each probe row is a sample
+row with one column replaced: NaN, +-inf, -0.0, values far outside the sample range,
+int32/int64 extremes, unseen, empty, padded (`"  val\t"`) and re-cased strings, nulls.
+It also reads the fitted pipeline: every tree split threshold `t` is probed at
+`t +- 1e-12`, `nextafter(t, +-inf)`, `t` and the float32 values either side of it (mapped
+back to raw columns through imputers and affine scalers), plus NaN on every split
+feature, encoder categories (including infrequent ones), `KBinsDiscretizer` edges,
+`SplineTransformer` knots and `Binarizer` thresholds. Rows the source pipeline itself
+rejects (NaN without an imputer, unknown categories with `handle_unknown="error"`,
+Box-Cox on `x <= 0`) are outside its domain and are skipped and counted, never failed.
+A row the source accepts and the compiled model rejects is a failure.
+
+Discrete outputs (labels, one-hot, codes) must match exactly; continuous ones within
+`atol + rtol * |expected|` with NaN/inf in the same cells. Classifier rows whose top two
+probabilities are within `1e-7` are counted as near ties (labels are still compared).
+`model.parity_report` records `mode`, `rows_checked`, `fuzz_rows_generated`,
+`fuzz_rows_checked`, `fuzz_rows_skipped_domain`, per-check `max_abs_error`,
+`max_rel_error`, `exact_match`, `near_tie_rows`, and `passed`.
+
+On a mismatch, `SKL007` carries a shrunk counterexample: one input row that fails on its
+own, the columns that trigger it (the others reset to a passing sample row), the
+expected and actual outputs, and, for a `Pipeline` (also inside
+`TransformedTargetRegressor`), the first step that diverges, found by bisecting over
+prefixes `pipe[:k]` and, where a prefix cannot be compiled alone, by compiling single
+steps on scikit-learn's own intermediate data:
+
+```text
+ERROR   SKL007 compiled model differs from the source pipeline (atol=1e-05, rtol=1e-05): adversarial.predict: 2 of 42 row(s) differ ...
+        at: prep2 (ColumnTransformer)
+        first failing step: prep2 (ColumnTransformer)
+        bisection: pipe[:2] diverges; pipe[:1] cannot be compiled alone; step 'prep2' diverges on its own
+        counterexample (adversarial.predict): 1 row {"km": 296.69, "state": "  NSW\t", "weight": 594.25}
+        trigger columns: ["state"]
+        expected: 164.22  actual: 184.13  max abs err: 19.90
+```
+
+Tree models are also checked three ways in the test suite: scikit-learn vs skiln vs
+[Treelite](https://treelite.readthedocs.io) (a dev-only dependency, never imported by
+skiln) on fuzzed, threshold-neighbourhood and NaN rows.
 
 ## Bundle format
 

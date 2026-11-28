@@ -5,23 +5,40 @@ have NaN/inf in exactly the same cells and agree elsewhere within ``atol + rtol 
 Discrete outputs (class labels, one-hot / ordinal / missing-flag columns) must match
 exactly, NaN included.
 
-Milestone 1 checks the sample batch plus the first row on its own (``N = 1``); the
-adversarial fuzzer and row shrinker extend ``verify="adversarial"`` in Milestone 2.
+Batches by mode:
+
+- ``"sample"``: the sample, then its first row alone (``N = 1``);
+- ``"adversarial"`` (default): those two plus the fuzzer's probe rows (``fuzz.py``)
+  restricted to rows the source pipeline accepts, and odd-sized slices of them
+  (``N = 3``, ``N = 7``).
+
+Any mismatch becomes one ``SKL007`` diagnostic whose counterexample the shrinker
+(``shrink.py``) reduces to one row, the columns that trigger it and, for a ``Pipeline``,
+the first step that diverges.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
+from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, Severity
-from skiln.ir.schema import is_pandas, is_polars
+from skiln.ir.schema import is_pandas
 from skiln.ir.types import Provenance
 from skiln.runtime.model import PortableModel
+from skiln.verify.batch import head, n_rows, take
+from skiln.verify.fuzz import generate, in_domain, quiet
+
+NEAR_TIE = 1e-7
+"""Rows whose top-2 source probabilities are this close are reported as near ties."""
+ODD_BATCHES = (3, 7)
 
 
 @dataclass(frozen=True)
@@ -35,30 +52,28 @@ class Check:
     max_rel_err: float
     mismatched_rows: tuple[int, ...]
     detail: str = ""
+    near_tie_rows: tuple[int, ...] = ()
+
+    @property
+    def exact_match(self) -> bool:
+        return self.passed and self.max_abs_err == 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "n_rows": self.n_rows,
             "passed": self.passed,
-            "max_abs_err": _json_float(self.max_abs_err),
-            "max_rel_err": _json_float(self.max_rel_err),
+            "exact_match": self.exact_match,
+            "max_abs_error": _json_float(self.max_abs_err),
+            "max_rel_error": _json_float(self.max_rel_err),
             "n_mismatched_rows": len(self.mismatched_rows),
+            "near_tie_rows": len(self.near_tie_rows),
             "detail": self.detail,
         }
 
 
 def _json_float(x: float) -> float | str:
     return float(x) if math.isfinite(x) else repr(float(x))
-
-
-def head(sample: Any, n: int) -> Any:
-    """The first ``n`` rows of a numpy array, pandas or polars DataFrame."""
-    if is_pandas(sample):
-        return sample.iloc[:n]
-    if is_polars(sample):
-        return sample.head(n)
-    return sample[:n]
 
 
 def _dense(x: Any) -> np.ndarray[Any, Any]:
@@ -92,10 +107,19 @@ def compare(
         e, a = exp[:, flags], act[:, flags]
         if e.dtype.kind == "f" and a.dtype.kind == "f":  # float64 holds every float32 exactly
             e, a = e.astype(np.float64), a.astype(np.float64)
-            bad[:, flags] = ~((e == a) | (np.isnan(e) & np.isnan(a)))
+            wrong = ~((e == a) | (np.isnan(e) & np.isnan(a)))
+            bad[:, flags] = wrong
+            if wrong.any():
+                with np.errstate(invalid="ignore"):
+                    diff = np.nan_to_num(np.abs(a - e)[wrong], nan=math.inf)
+                    scale = np.abs(np.where(e[wrong] == 0, 1.0, e[wrong]))
+                max_abs = float(diff.max())
+                max_rel = float(np.nan_to_num(diff / scale, nan=math.inf).max())
         else:  # Python ==: exact for ints beyond 2**53 and mixed int/float, strings
             both_nan = _nan_mask(e) & _nan_mask(a)
             bad[:, flags] = (e.astype(object) != a.astype(object)) & ~both_nan
+            if bad[:, flags].any():
+                max_abs = max_rel = math.inf
     cont = ~flags
     if cont.any():
         e = exp[:, cont].astype(np.float64)
@@ -106,8 +130,8 @@ def compare(
             err = np.where(finite, np.abs(a - e), 0.0)
             rel = np.where(finite & (e != 0), err / np.abs(np.where(e == 0, 1, e)), 0.0)
         bad[:, cont] = ~(same_special | (finite & (err <= atol + rtol * np.abs(e))))
-        max_abs = float(err.max(initial=0.0))
-        max_rel = float(rel.max(initial=0.0))
+        max_abs = max(max_abs, float(err.max(initial=0.0)))
+        max_rel = max(max_rel, float(rel.max(initial=0.0)))
         if (~finite & ~same_special).any():
             max_abs = max_rel = math.inf
     rows = tuple(int(r) for r in np.flatnonzero(bad.any(axis=1)))
@@ -123,17 +147,56 @@ def _nan_mask(arr: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
     return np.zeros(arr.shape, dtype=bool)
 
 
-def _outputs(
-    task: str, hard_proba: bool
-) -> list[tuple[str, Callable[[Any, Any], Any], Callable[[PortableModel, Any], Any]]]:
+def near_ties(proba: Any) -> tuple[int, ...]:
+    """Rows whose two largest probabilities are within ``NEAR_TIE`` of each other."""
+    p = _dense(proba).astype(np.float64)
+    if p.ndim != 2 or p.shape[1] < 2:
+        return ()
+    top2 = np.sort(p, axis=1)[:, -2:]
+    with np.errstate(invalid="ignore"):
+        gap = top2[:, 1] - top2[:, 0]
+    return tuple(int(r) for r in np.flatnonzero(gap <= NEAR_TIE))
+
+
+@dataclass(frozen=True)
+class Output:
+    """One method compared between the source pipeline and the compiled model."""
+
+    name: str
+    ref: Callable[[Any, Any], Any]
+    run: Callable[[PortableModel, Any], Any]
+    discrete: Sequence[bool] | bool
+
+
+def outputs(task: str, hard_proba: bool, transform_discrete: Sequence[bool]) -> list[Output]:
     if task == "transform":
-        return [("transform", lambda p, x: p.transform(x), lambda m, x: m.transform(x))]
-    out = [("predict", lambda p, x: p.predict(x), lambda m, x: m.predict(x))]
+        return [
+            Output(
+                "transform", lambda p, x: p.transform(x), lambda m, x: m.transform(x),
+                transform_discrete,
+            )
+        ]  # fmt: skip
+    out = [
+        Output(
+            "predict", lambda p, x: p.predict(x), lambda m, x: m.predict(x),
+            task == "classification",
+        )
+    ]  # fmt: skip
     if task == "classification" and not hard_proba:
         out.append(
-            ("predict_proba", lambda p, x: p.predict_proba(x), lambda m, x: m.predict_proba(x))
-        )
+            Output(
+                "predict_proba", lambda p, x: p.predict_proba(x),
+                lambda m, x: m.predict_proba(x), False,
+            )
+        )  # fmt: skip
     return out
+
+
+@dataclass(frozen=True)
+class Failure:
+    check: Check
+    batch: Any
+    output: Output
 
 
 def verify(
@@ -148,94 +211,139 @@ def verify(
     rtol: float,
 ) -> tuple[dict[str, Any], list[Diagnostic]]:
     """Run every parity check; returns the JSON-safe report and SKL007 diagnostics."""
+    from skiln.verify.shrink import crashing_row, explain
+
     task = model.manifest.task
     schema = model.manifest.input_schema
     if schema.kind == "dataframe":  # extra / reordered columns, as infer_schema accepts them
         cols = list(schema.names)
         sample = sample[cols] if is_pandas(sample) else sample.select(cols)
+    outs = outputs(task, hard_proba, transform_discrete)
+    batches: list[tuple[str, Any]] = [("sample", sample), ("single_row", head(sample, 1))]
+    fuzz_generated = fuzz_checked = 0
+    fuzz_kinds: dict[str, int] = {}
+    white_box_error = None
+    if mode == "adversarial":
+        fuzz = generate(pipeline, sample, schema)
+        fuzz_generated = fuzz.n_rows
+        white_box_error = fuzz.white_box_error
+
+        def run_source(batch: Any) -> None:
+            for out in outs:
+                out.ref(pipeline, batch)
+
+        kept = in_domain(run_source, fuzz.rows)
+        fuzz_checked = len(kept)
+        fuzz_kinds = dict(sorted(Counter(fuzz.kinds[i] for i in kept).items()))
+        if kept:
+            adversarial = take(fuzz.rows, kept)
+            batches.append(("adversarial", adversarial))
+            for size in ODD_BATCHES:
+                if len(kept) >= size:
+                    rows = np.linspace(0, len(kept) - 1, size).round().astype(int).tolist()
+                    batches.append((f"odd_batch_{size}", take(adversarial, rows)))
+
     checks: list[Check] = []
+    failures: list[Failure] = []
     diagnostics: list[Diagnostic] = []
-    batches = [("sample", sample), ("single_row", head(sample, 1))]
     for batch_name, batch in batches:
-        for output, run_ref, run_model in _outputs(task, hard_proba):
-            discrete: Sequence[bool] | bool = (
-                transform_discrete
-                if task == "transform"
-                else output == "predict" and task == "classification"
-            )
-            name = f"{batch_name}.{output}"
+        fuzzed = batch_name not in ("sample", "single_row")
+        guard: Callable[[], AbstractContextManager[Any]] = quiet if fuzzed else nullcontext
+        ties: tuple[int, ...] = ()
+        for out in outs:
+            name = f"{batch_name}.{out.name}"
             try:
-                expected = run_ref(pipeline, batch)
+                with guard():
+                    expected = out.ref(pipeline, batch)
             except Exception as exc:
                 diagnostics.append(_crashed(name, "the source pipeline", exc))
                 continue
             try:
-                actual = run_model(model, batch)
+                with guard():
+                    actual = out.run(model, batch)
             except Exception as exc:
-                diagnostics.append(_crashed(name, "the compiled model", exc))
+                row = crashing_row(model, out, batch, schema)
+                diagnostics.append(_crashed(name, "the compiled model", exc, row))
                 continue
-            check = compare(name, expected, actual, discrete, atol, rtol)
+            check = compare(name, expected, actual, out.discrete, atol, rtol)
+            if out.name == "predict_proba":
+                ties = near_ties(expected)
             checks.append(check)
             if not check.passed:
-                diagnostics.append(_failure(check, batch, atol, rtol))
+                failures.append(Failure(check, batch, out))
+        if ties:  # predict and predict_proba of a batch share the tie rows
+            for i, c in enumerate(checks):
+                if c.name.startswith(f"{batch_name}."):
+                    checks[i] = dataclasses.replace(c, near_tie_rows=ties)
+    if failures:
+        diagnostics.append(
+            _failure(
+                failures, explain(failures[0], pipeline, model, sample, atol, rtol), atol, rtol
+            )
+        )
     passed = all(c.passed for c in checks) and not diagnostics
+    sizes = {name: n_rows(batch) for name, batch in batches}
     report = {
         "mode": mode,
-        "batches": {name: int(_n_rows(batch)) for name, batch in batches},
         "atol": atol,
         "rtol": rtol,
         "passed": passed,
+        "batches": sizes,
+        "rows_checked": sum(sizes.values()),
+        "fuzz_rows_generated": fuzz_generated,
+        "fuzz_rows_checked": fuzz_checked,
+        "fuzz_rows_skipped_domain": fuzz_generated - fuzz_checked,
+        "fuzz_probe_kinds": fuzz_kinds,
+        "fuzz_white_box_error": white_box_error,
+        "near_tie_rows": sum(len(c.near_tie_rows) for c in checks if c.name.endswith("proba")),
         "checks": [c.to_dict() for c in checks],
     }
     return report, diagnostics
 
 
-def _n_rows(batch: Any) -> int:
-    return int(batch.shape[0])
+_FIX_HINT = (
+    "export with precision='float64'. If a tree model follows a transcendental function "
+    "(np.sin, np.log, ...) of discrete values, it may split on last-bit differences no "
+    "ONNX kernel reproduces: round that feature before the model. Otherwise report a "
+    "skiln bug with this counterexample."
+)
 
 
-def _crashed(name: str, who: str, exc: Exception) -> Diagnostic:
+def _crashed(name: str, who: str, exc: Exception, row: dict[str, Any] | None = None) -> Diagnostic:
+    hint = (
+        "pass a sample the fitted pipeline accepts"
+        if row is None
+        else "the compiled model rejects an input the source pipeline accepts; report a "
+        "skiln bug with this counterexample"
+    )
     return Diagnostic(
         DiagnosticCode.PARITY_FAILURE,
         Severity.ERROR,
         f"{name}: {who} raised {type(exc).__name__}: {exc}",
         Provenance((), "pipeline"),
-        "pass a sample the fitted pipeline accepts",
+        hint,
+        counterexample=row,
     )
 
 
-def _failure(check: Check, batch: Any, atol: float, rtol: float) -> Diagnostic:
-    row = check.mismatched_rows[0] if check.mismatched_rows else 0
-    detail = check.detail or (
-        f"{len(check.mismatched_rows)} of {check.n_rows} row(s) differ "
-        f"(max abs err {check.max_abs_err:.3g}, max rel err {check.max_rel_err:.3g}; "
-        f"atol={atol:g}, rtol={rtol:g})"
-    )
+def _failure(failures: list[Failure], explained: Any, atol: float, rtol: float) -> Diagnostic:
+    parts = []
+    for f in failures:
+        c = f.check
+        parts.append(
+            f"{c.name}: "
+            + (
+                c.detail
+                or f"{len(c.mismatched_rows)} of {c.n_rows} row(s) differ (max abs err "
+                f"{c.max_abs_err:.3g}, max rel err {c.max_rel_err:.3g})"
+            )
+        )
     return Diagnostic(
         DiagnosticCode.PARITY_FAILURE,
         Severity.ERROR,
-        f"{check.name} differs from the source pipeline: {detail}",
-        Provenance((), "pipeline"),
-        "export with precision='float64'. If a tree model follows a transcendental function "
-        "(np.sin, np.log, ...) of discrete values, it may split on last-bit differences no "
-        "ONNX kernel reproduces: round that feature before the model. Otherwise report a "
-        "skiln bug with this counterexample.",
-        counterexample=_row(batch, row),
+        f"compiled model differs from the source pipeline (atol={atol:g}, rtol={rtol:g}): "
+        + "; ".join(parts),
+        explained.provenance or Provenance((), "pipeline"),
+        _FIX_HINT,
+        counterexample=explained.counterexample,
     )
-
-
-def _row(batch: Any, i: int) -> dict[str, Any]:
-    if is_pandas(batch):
-        return {str(k): _scalar(v) for k, v in batch.iloc[i].items()}
-    if is_polars(batch):
-        return {str(k): _scalar(v) for k, v in batch.row(i, named=True).items()}
-    arr = np.asarray(batch)
-    return {f"x{j}": _scalar(v) for j, v in enumerate(arr[i])}
-
-
-def _scalar(v: Any) -> Any:
-    if isinstance(v, np.generic):
-        v = v.item()
-    if isinstance(v, float) and not math.isfinite(v):
-        return repr(v)
-    return v if isinstance(v, int | float | str | bool) or v is None else repr(v)

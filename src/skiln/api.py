@@ -33,9 +33,12 @@ def export(
     """Compile a fitted pipeline to a verified ``PortableModel``; save it to ``to`` if given.
 
     ``sample`` is representative input (numpy array, pandas or polars DataFrame): it fixes
-    the input schema and is the parity-check data. Raises ``PortabilityError`` (carrying
-    the report) if any step cannot be compiled to ``target`` or the compiled model differs
-    from ``pipeline`` beyond ``atol``/``rtol``; an unverified broken model is never returned.
+    the input schema and is the parity-check data. ``verify="adversarial"`` also checks a
+    single row and deterministic fuzzed probe rows derived from ``sample`` and the fitted
+    pipeline; ``"sample"`` checks the sample and a single row; ``"none"`` skips parity.
+    Raises ``PortabilityError`` (carrying the report) if any step cannot be compiled to
+    ``target`` or the compiled model differs from ``pipeline`` beyond ``atol``/``rtol``;
+    an unverified broken model is never returned (unless ``verify="none"``).
     """
     from skiln.compiler import compile_pipeline
 
@@ -64,7 +67,8 @@ def check(
 
     Never raises for portability problems: each one is a ``Diagnostic`` with the step it
     came from and a fix hint. With ``verify != "none"`` the compiled graph is also
-    parity-checked on ``sample``.
+    parity-checked (see ``export``); a parity failure (``SKL007``) carries a one-row
+    counterexample, its trigger columns and the first pipeline step that diverges.
     """
     from skiln.compiler import compile_pipeline
 
