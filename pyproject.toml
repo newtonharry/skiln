@@ -81,8 +81,10 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py", "pool_*.py"]
-addopts = "-ra --strict-markers"
+# Ring 1 (the default) is offline and deterministic; `pytest -m ood_extended` runs Ring 2
+# (a later -m on the command line replaces this one)
+addopts = "-ra --strict-markers -m 'not ood_extended'"
 markers = [
     "ood: out-of-distribution adversarial parity checks (default suite)",
-    "ood_extended: slow, extended out-of-distribution parity sweeps",
+    "ood_extended: extended Ring-2 OpenML and deeper ensemble sweep (network / heavier compute)",
 ]

@@ -26,5 +26,15 @@ jobs:
         run: uv run ruff format --check .
       - name: Mypy
         run: uv run mypy src
-      - name: Pytest
-        run: uv run pytest -v
+      - name: Pytest (Ring 1, offline)
+        run: uv run pytest -v -m "not ood_extended"
+      - name: CLI
+        run: uv run skiln --help
+      - name: Serving isolation (fresh python -I)
+        run: uv run python benchmarks/serving_isolation.py
+      - name: Serving with only onnxruntime + numpy
+        run: |
+          uv venv "$RUNNER_TEMP/serve" --python ${{ matrix.python-version }}
+          uv pip install --python "$RUNNER_TEMP/serve/bin/python" onnxruntime numpy
+          uv pip install --python "$RUNNER_TEMP/serve/bin/python" --no-deps .
+          uv run python benchmarks/serving_isolation.py --python "$RUNNER_TEMP/serve/bin/python"

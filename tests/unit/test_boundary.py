@@ -900,7 +900,7 @@ def test_boundary_ops_after_skrub_clean_null_strings_fail_closed() -> None:
     ("case", "match", "needle", "probe"),
     [
         ("upper", "contains", "S", ["ß", "aßb", "s", "x", None]),  # "ß".upper() == "SS"
-        ("upper", "ends_with", "SS", ["ß", "ßx", "Ss", "S", None]),
+        ("upper", "ends_with", "SS", ["ß", "ßx", "ßs", "Ss", "S", None]),  # "ßs" -> "SSS"
         ("lower", "starts_with", "i", ["İ", "İx", "I", "x", None]),  # "İ".lower() == "i̇"
     ],
 )

@@ -32,9 +32,6 @@ is reserved for opaque Python callables). Both carry a ``split-auto`` hint.
 from __future__ import annotations
 
 import datetime as dt
-import subprocess
-import sys
-import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -51,22 +48,19 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
-import skiln
 from skiln import DiagnosticCode, PortableModel
-from tests.ood.conftest import ATOL, RTOL, compare
+from tests.ood.harness import (
+    ATOL,
+    RTOL,
+    Builder,
+    OodCase,
+    print_result,
+    run_case,
+    serve_in_fresh_process,
+)
 
 pytestmark = pytest.mark.ood
-FORBIDDEN = {
-    "sklearn", "polars", "pandas", "pyarrow", "onnx", "spox", "xgboost", "lightgbm", "skrub",
-    "scipy", "treelite",
-}  # fmt: skip
-RNG = np.random.default_rng(2026)
-
-
-def _report(name: str, lines: list[Any]) -> None:
-    print(f"\n[OOD pool 4] {name}")
-    for line in lines:
-        print(f"  {line}")
+WALLS = ("onnx-strict", "onnx-boundary")
 
 
 class Stateless(BaseEstimator, TransformerMixin):
@@ -75,44 +69,6 @@ class Stateless(BaseEstimator, TransformerMixin):
 
     def __sklearn_is_fitted__(self) -> bool:  # stateless: Pipeline(...)[:k] may end here
         return True
-
-
-def _fails_closed(
-    pipe: Any, sample: Any, targets: tuple[str, ...], code: DiagnosticCode, step: str
-) -> list[str]:
-    out = []
-    for target in targets:
-        report = skiln.check(pipe, sample, target=target, verify="none")  # type: ignore[arg-type]
-        assert not report.ok, f"{target} should fail closed"
-        error = report.errors[0]
-        assert error.code is code, error.format()
-        assert error.provenance is not None and step in error.provenance.step_path
-        assert "split-auto" in (error.fix_hint or "") or code is (
-            DiagnosticCode.INGRESS_REQUIRES_BOUNDARY
-        )
-        with pytest.raises(skiln.PortabilityError):
-            skiln.export(pipe, sample, target=target, verify="none")  # type: ignore[arg-type]
-        out.append(f"{target}: {error.code.value} at {error.provenance.format()}")
-    return out
-
-
-def _passes(pipe: Any, sample: Any, probe: Any, target: str) -> tuple[PortableModel, list[Any]]:
-    model = skiln.export(pipe, sample, target=target, verify="adversarial", atol=ATOL, rtol=RTOL)  # type: ignore[arg-type]
-    report = model.parity_report
-    assert report is not None and report["passed"] and report["mode"] == "adversarial"
-    assert report["fuzz_rows_checked"] > 0 and report["fuzz_white_box_error"] is None
-    batches = report["batches"]
-    assert batches["single_row"] == 1 and batches.get("odd_batch_3") == 3
-    is_classifier = hasattr(pipe, "classes_")
-    results: list[Any] = [
-        compare("predict", pipe.predict(probe), model.predict(probe), exact=is_classifier)
-    ]
-    if is_classifier:
-        results.append(
-            compare("predict_proba", pipe.predict_proba(probe), model.predict_proba(probe))
-        )
-    results.append(f"{target}: {report['rows_checked']} rows, {report['fuzz_rows_checked']} fuzzed")
-    return model, results
 
 
 def _split_shape(model: PortableModel, cut: int, suffix: list[str]) -> str:
@@ -148,7 +104,7 @@ def _udf_data(n: int) -> pl.DataFrame:
     )
 
 
-def test_polars_udf_then_gbdt() -> None:
+def udf_gbdt() -> OodCase:
     df = _udf_data(300)
     y = (df["amount"] > 100).cast(pl.Int64).to_numpy() + (df["segment"] == "c").to_numpy()
     pipe = Pipeline(
@@ -165,9 +121,6 @@ def test_polars_udf_then_gbdt() -> None:
             ("model", lgb.LGBMClassifier(n_estimators=30, num_leaves=8, verbose=-1)),
         ]
     ).fit(df, y)  # fmt: skip
-    lines = _fails_closed(
-        pipe, df, ("onnx-strict", "onnx-boundary"), DiagnosticCode.UDF_REJECTED, "udf"
-    )
     probe = pl.DataFrame(
         {
             "name": ["", "AEIOUé", "zzz", "x" * 50],
@@ -175,10 +128,16 @@ def test_polars_udf_then_gbdt() -> None:
             "segment": ["a", "unseen", None, "c"],
         }
     )
-    model, results = _passes(pipe, df, probe, "split-auto")
-    _report("Polars map_elements UDF -> OrdinalEncoder -> LGBMClassifier", [
-        *lines, _split_shape(model, 1, ["ct", "model"]), *results,
-    ])  # fmt: skip
+    label = "Polars map_elements UDF -> OrdinalEncoder -> LGBMClassifier"
+    return OodCase(
+        4, label, pipe, probe, sample=df, target="split-auto",
+        walls=WALLS, wall_code=DiagnosticCode.UDF_REJECTED, wall_step="udf",
+    )  # fmt: skip
+
+
+def test_polars_udf_then_gbdt() -> None:
+    result = run_case(udf_gbdt())
+    print_result(result, _split_shape(result.model, 1, ["ct", "model"]))
 
 
 # --------------------------------------------------------------------------- 2. batch aggregate
@@ -193,21 +152,24 @@ class BatchFeatures(Stateless):
         )
 
 
-def test_polars_batch_aggregate_then_sklearn() -> None:
+def batch_aggregate() -> OodCase:
     rng = np.random.default_rng(4)
     df = pl.DataFrame({"x": rng.gamma(2.0, 1.0, 200), "g": rng.choice(["p", "q", "r"], 200)})
     y = df["x"].to_numpy() * 3 + rng.normal(size=200)
     pipe = Pipeline([("batch", BatchFeatures()), ("sc", StandardScaler()), ("model", Ridge())]).fit(
         df, y
     )
-    lines = _fails_closed(
-        pipe, df, ("onnx-strict", "onnx-boundary"), DiagnosticCode.BATCH_OP_REJECTED, "batch"
-    )
     probe = pl.DataFrame({"x": [0.0, 1e6, 2.5, 7.0, 1e-9], "g": ["p", "p", "q", "zz", "r"]})
-    model, results = _passes(pipe, df, probe, "split-auto")
-    _report("Polars x - x.mean(), x / x.sum().over(g) -> StandardScaler -> Ridge", [
-        *lines, _split_shape(model, 1, ["sc", "model"]), *results,
-    ])  # fmt: skip
+    label = "Polars x - x.mean(), x / x.sum().over(g) -> StandardScaler -> Ridge"
+    return OodCase(
+        4, label, pipe, probe, sample=df, target="split-auto",
+        walls=WALLS, wall_code=DiagnosticCode.BATCH_OP_REJECTED, wall_step="batch",
+    )  # fmt: skip
+
+
+def test_polars_batch_aggregate_then_sklearn() -> None:
+    result = run_case(batch_aggregate())
+    print_result(result, _split_shape(result.model, 1, ["sc", "model"]))
 
 
 # --------------------------------------------------------------------------- 3. raw pandas
@@ -222,7 +184,7 @@ class PandasRatios(Stateless):
         return out
 
 
-def test_raw_pandas_transformer_scaler_estimator() -> None:
+def raw_pandas() -> OodCase:
     rng = np.random.default_rng(5)
     pdf = pd.DataFrame(
         {
@@ -239,9 +201,6 @@ def test_raw_pandas_transformer_scaler_estimator() -> None:
             ("model", HistGradientBoostingClassifier(max_iter=30)),
         ]
     ).fit(pdf, y)
-    lines = _fails_closed(
-        pipe, pdf, ("onnx-strict", "onnx-boundary"), DiagnosticCode.UNSUPPORTED_ESTIMATOR, "pandas"
-    )
     probe = pd.DataFrame(
         {
             "income": [0.0, 1e9, -5.0, 3e4],
@@ -249,10 +208,16 @@ def test_raw_pandas_transformer_scaler_estimator() -> None:
             "age": [0, 200, 30, 45.0],
         }
     )
-    model, results = _passes(pipe, pdf, probe, "split-auto")
-    _report("raw pandas transformer -> StandardScaler -> HistGradientBoostingClassifier", [
-        *lines, _split_shape(model, 1, ["sc", "model"]), *results,
-    ])  # fmt: skip
+    label = "raw pandas transformer -> StandardScaler -> HistGradientBoostingClassifier"
+    return OodCase(
+        4, label, pipe, probe, sample=pdf, target="split-auto",
+        walls=WALLS, wall_code=DiagnosticCode.UNSUPPORTED_ESTIMATOR, wall_step="pandas",
+    )  # fmt: skip
+
+
+def test_raw_pandas_transformer_scaler_estimator() -> None:
+    result = run_case(raw_pandas())
+    print_result(result, _split_shape(result.model, 1, ["sc", "model"]))
 
 
 # --------------------------------------------------------------------------- 4. skrub text
@@ -276,25 +241,10 @@ def _tickets(n: int) -> tuple[pd.DataFrame, np.ndarray]:
     return df, y.to_numpy() if hasattr(y, "to_numpy") else y
 
 
-@pytest.mark.parametrize(
-    "encoder",
-    [skrub.GapEncoder(n_components=4, random_state=0), skrub.MinHashEncoder(n_components=6)],
-    ids=["GapEncoder", "MinHashEncoder"],
-)
-def test_skrub_text_encoder_then_hgb(encoder: Any) -> None:
+def skrub_text(encoder: Any) -> OodCase:
     df, y = _tickets(300)
     tv = skrub.TableVectorizer(high_cardinality=encoder, cardinality_threshold=20)
     pipe = make_pipeline(tv, HistGradientBoostingClassifier(max_iter=20)).fit(df, y)
-    lines = _fails_closed(
-        pipe,
-        df,
-        ("onnx-strict", "onnx-boundary"),
-        DiagnosticCode.UNSUPPORTED_ESTIMATOR,
-        "tablevectorizer",
-    )
-    report = skiln.check(pipe, df, target="onnx-strict", verify="none")
-    assert "'notes'" in report.errors[0].message
-    assert type(encoder).__name__ in report.errors[0].message
     probe = pd.DataFrame(
         {
             "notes": ["", "refund refund refund", "ünseen \U0001f600 words", "late #9999"],
@@ -302,10 +252,20 @@ def test_skrub_text_encoder_then_hgb(encoder: Any) -> None:
             "hours": [0.0, 1e6, np.nan, 2.0],
         }
     )
-    model, results = _passes(pipe, df, probe, "split-auto")
-    _report(f"skrub TableVectorizer({type(encoder).__name__}) -> HistGradientBoostingClassifier", [
-        *lines, _split_shape(model, 1, ["histgradientboostingclassifier"]), *results,
-    ])  # fmt: skip
+    label = f"skrub TableVectorizer({type(encoder).__name__}) -> HistGradientBoostingClassifier"
+    return OodCase(
+        4, label, pipe, probe, sample=df, target="split-auto",
+        walls=WALLS, wall_code=DiagnosticCode.UNSUPPORTED_ESTIMATOR, wall_step="tablevectorizer",
+        prep_parity=False,  # the prefix is all of pipe[:-1]: nothing left to compile alone
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("encoder", ["GapEncoder", "MinHashEncoder"])
+def test_skrub_text_encoder_then_hgb(encoder: str) -> None:
+    result = run_case(CASES[f"skrub_{encoder}"]())
+    message = result.walls["onnx-strict"].errors[0].message
+    assert "'notes'" in message and encoder in message
+    print_result(result, _split_shape(result.model, 1, ["histgradientboostingclassifier"]))
 
 
 # --------------------------------------------------------------------------- 5. boundary
@@ -391,15 +351,22 @@ INGRESS_PROBE = pl.DataFrame(
 )
 
 
-def test_unbounded_strings_locale_dates_and_time_zones_at_the_boundary(tmp_path: Path) -> None:
+def ingress_boundary() -> OodCase:
     pipe, df = _ingress_pipeline()
-    strict = skiln.check(pipe, df, target="onnx-strict", verify="none")
-    assert not strict.ok
+    label = "str.strip/lower/replace_all/slice, %m/%d/%Y + %d-%b-%Y, Australia/Sydney -> HGB"
+    return OodCase(
+        4, label, pipe, INGRESS_PROBE, sample=df, target="onnx-boundary",
+        walls=("onnx-strict",), wall_code=DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+        wall_step="ingress",
+    )  # fmt: skip
+
+
+def test_unbounded_strings_locale_dates_and_time_zones_at_the_boundary(tmp_path: Path) -> None:
+    case = ingress_boundary()
+    result = run_case(case)
+    strict, model = result.walls["onnx-strict"], result.model
     assert all(e.code is DiagnosticCode.INGRESS_REQUIRES_BOUNDARY for e in strict.errors)
     assert "target='onnx-boundary'" in (strict.errors[0].fix_hint or "")
-    with pytest.raises(skiln.PortabilityError, match="SKL005"):
-        skiln.export(pipe, df, target="onnx-strict", verify="none")
-    model, results = _passes(pipe, df, INGRESS_PROBE, "onnx-boundary")
     kinds = model.parity_report["fuzz_probe_kinds"]  # type: ignore[index]
     assert {"boundary_unicode", "boundary_date", "boundary_pattern"} <= set(kinds)
     steps = {(o.source, tuple(op["op"] for op in o.ops)) for o in model.boundary.outputs}
@@ -409,37 +376,14 @@ def test_unbounded_strings_locale_dates_and_time_zones_at_the_boundary(tmp_path:
     assert sorted(p.name for p in bundle.iterdir()) == [
         "boundary.json", "manifest.json", "model.onnx", "parity_report.json",
     ]  # fmt: skip
-    expected = pipe.predict(INGRESS_PROBE)
-    code = textwrap.dedent(
-        f"""
-        import datetime, json, sys, zoneinfo
-        import numpy as np
-        import skiln
-        model = skiln.load({str(bundle)!r})
-        probe = {{
-            "suburb": np.array({INGRESS_PROBE["suburb"].to_list()!r}, dtype=object),
-            "ref": np.array({INGRESS_PROBE["ref"].to_list()!r}, dtype=object),
-            "us_date": np.array({INGRESS_PROBE["us_date"].to_list()!r}, dtype=object),
-            "eu_date": np.array({INGRESS_PROBE["eu_date"].to_list()!r}, dtype=object),
-            "pickup": np.array({INGRESS_PROBE["pickup"].to_list()!r}, dtype=object),
-            "km": np.array({[np.nan if v is None else v for v in INGRESS_PROBE["km"].to_list()]!r}),
-        }}
-        print(json.dumps(model.predict(probe).tolist()))
-        banned = {FORBIDDEN!r}
-        print(json.dumps(sorted({{m.split(".")[0] for m in sys.modules}} & banned)))
-        """
-    ).replace("nan", "float('nan')")
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=True
-    )
-    served, imported = result.stdout.strip().splitlines()
-    np.testing.assert_allclose(np.array(eval(served)), expected, atol=ATOL, rtol=RTOL)
-    assert imported == "[]"
-    _report("str.strip/lower/replace_all/slice, %m/%d/%Y + %d-%b-%Y, Australia/Sydney -> HGB", [
-        f"onnx-strict: {len(strict.errors)} x SKL005 (first at {strict.errors[0].provenance.format()})",  # type: ignore[union-attr]  # noqa: E501
+    served, imported = serve_in_fresh_process(bundle, INGRESS_PROBE)
+    np.testing.assert_allclose(served, case.pipe.predict(INGRESS_PROBE), atol=ATOL, rtol=RTOL)
+    assert imported == []
+    print_result(
+        result,
+        f"onnx-strict: {len(strict.errors)} x SKL005",
         f"onnx-boundary: {len(model.boundary.outputs)} boundary steps, fresh process imports []",
-        *results,
-    ])  # fmt: skip
+    )
 
 
 # --------------------------------------------------------------------------- 6. null vs empty
@@ -458,7 +402,7 @@ class NullVsEmpty(Stateless):
         )
 
 
-def test_null_and_empty_strings_stay_distinct_through_the_boundary() -> None:
+def null_vs_empty() -> OodCase:
     rng = np.random.default_rng(6)
     notes = rng.choice(np.array(["", None, " ", "ok", "\t", "fine thanks"], dtype=object), 240)
     df = pl.DataFrame({"note": notes.tolist(), "x": rng.normal(size=240)})
@@ -466,9 +410,18 @@ def test_null_and_empty_strings_stay_distinct_through_the_boundary() -> None:
     pipe = Pipeline(
         [("flags", NullVsEmpty()), ("model", HistGradientBoostingClassifier(max_iter=20))]
     ).fit(df, y)
-    assert not skiln.check(pipe, df, target="onnx-strict", verify="none").ok
     probe = pl.DataFrame({"note": [None, "", " ", " ", "x", None, ""], "x": [0.0] * 7})
-    model, results = _passes(pipe, df, probe, "onnx-boundary")
+    label = "is_null / == '' / len_chars / fill_null through the boundary"
+    return OodCase(
+        4, label, pipe, probe, sample=df, target="onnx-boundary",
+        walls=("onnx-strict",), wall_code=DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+        wall_step="flags",
+    )  # fmt: skip
+
+
+def test_null_and_empty_strings_stay_distinct_through_the_boundary() -> None:
+    result = run_case(null_vs_empty())
+    model, probe = result.model, result.case.probe
     assert model.predict(probe[:2]).tolist() == [0, 1]  # null and "" land in different classes
     transformed = model.boundary.run(model.graph_inputs(probe))
     lengths = transformed[
@@ -479,4 +432,15 @@ def test_null_and_empty_strings_stay_distinct_through_the_boundary() -> None:
         )
     ]
     assert lengths[:2].tolist() == [-(2**63), 0]  # null stays null, "" has length 0
-    _report("is_null / == '' / len_chars / fill_null through the boundary", results)
+    print_result(result)
+
+
+CASES: dict[str, Builder] = {
+    "udf_gbdt": udf_gbdt,
+    "batch_aggregate": batch_aggregate,
+    "raw_pandas": raw_pandas,
+    "skrub_GapEncoder": lambda: skrub_text(skrub.GapEncoder(n_components=4, random_state=0)),
+    "skrub_MinHashEncoder": lambda: skrub_text(skrub.MinHashEncoder(n_components=6)),
+    "ingress_boundary": ingress_boundary,
+    "null_vs_empty": null_vs_empty,
+}

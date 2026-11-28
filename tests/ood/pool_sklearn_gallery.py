@@ -14,8 +14,6 @@ NumPy's last bit; skiln then refuses the export with SKL007 (pinned in
 
 from __future__ import annotations
 
-from typing import Any
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -32,13 +30,9 @@ from sklearn.preprocessing import (
     StandardScaler,
 )
 
+from tests.ood.harness import Builder, OodCase, print_result, run_case
+
 pytestmark = pytest.mark.ood
-
-
-def _report(name: str, results: list[Any]) -> None:
-    print(f"\n[OOD pool 1] {name}")
-    for r in results:
-        print(f"  {r}")
 
 
 # --------------------------------------------------------------------------- Titanic
@@ -64,7 +58,7 @@ def _titanic(n: int, rng: np.random.Generator) -> pd.DataFrame:
     return df
 
 
-def test_titanic_mixed_types(ood_parity: Any) -> None:
+def titanic() -> OodCase:
     rng = np.random.default_rng(1912)
     X = _titanic(900, rng)
     logit = (
@@ -125,8 +119,7 @@ def test_titanic_mixed_types(ood_parity: Any) -> None:
         ],
         ignore_index=True,
     )
-    results = ood_parity(pipe, probe)
-    _report("Titanic mixed-type -> LogisticRegression", results)
+    return OodCase(1, "Titanic mixed-type -> LogisticRegression", pipe, probe)
 
 
 # --------------------------------------------------------------------------- Bike Sharing
@@ -151,7 +144,7 @@ def _bikes(n: int, rng: np.random.Generator) -> pd.DataFrame:
     return df
 
 
-def test_bike_sharing_cyclical(ood_parity: Any) -> None:
+def bike_sharing() -> OodCase:
     rng = np.random.default_rng(2011)
     X = _bikes(1500, rng)
     rush = np.exp(-((X["hour"] - 8) ** 2) / 4) + np.exp(-((X["hour"] - 17.5) ** 2) / 6)
@@ -213,8 +206,8 @@ def test_bike_sharing_cyclical(ood_parity: Any) -> None:
         ],
         ignore_index=True,
     )
-    results = ood_parity(pipe, probe)
-    _report("Bike Sharing cyclical -> HistGradientBoostingRegressor", results)
+    label = "Bike Sharing cyclical -> HistGradientBoostingRegressor"
+    return OodCase(1, label, pipe, probe)
 
 
 # --------------------------------------------------------------------------- California
@@ -238,7 +231,7 @@ def _housing(n: int, rng: np.random.Generator) -> pd.DataFrame:
     return df
 
 
-def test_california_housing_transformed_target(ood_parity: Any) -> None:
+def california_housing() -> OodCase:
     rng = np.random.default_rng(1990)
     X = _housing(1200, rng)
     price = 0.4 * X["MedInc"].fillna(3.5) + 0.01 * X["HouseAge"] - 0.05 * (X["Latitude"] - 35)
@@ -290,5 +283,17 @@ def test_california_housing_transformed_target(ood_parity: Any) -> None:
         ],
         ignore_index=True,
     )
-    results = ood_parity(pipe, probe)
-    _report("California Housing TransformedTargetRegressor(RF)", results)
+    label = "California Housing TransformedTargetRegressor(RF)"
+    return OodCase(1, label, pipe, probe)
+
+
+CASES: dict[str, Builder] = {
+    "titanic": titanic,
+    "bike_sharing": bike_sharing,
+    "california_housing": california_housing,
+}
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_case(name: str) -> None:
+    print_result(run_case(CASES[name]()))

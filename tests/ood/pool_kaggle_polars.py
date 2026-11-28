@@ -8,7 +8,7 @@ the training distribution: nulls in every column, unseen categories, malformed s
 pre-1970 timestamps, coordinates and amounts far outside the training range.
 
 Both ``pipe[:-1].transform`` and the full pipeline must match under
-``verify="adversarial"`` in ``onnx-strict`` (see ``tests/ood/conftest.py``).
+``verify="adversarial"`` in ``onnx-strict`` (see ``tests/ood/harness.py``).
 """
 
 from __future__ import annotations
@@ -28,13 +28,9 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
+from tests.ood.harness import Builder, OodCase, print_result, run_case
+
 pytestmark = pytest.mark.ood
-
-
-def _report(name: str, results: list[Any]) -> None:
-    print(f"\n[OOD pool 2] {name}")
-    for r in results:
-        print(f"  {r}")
 
 
 class PolarsStep(BaseEstimator, TransformerMixin):
@@ -123,29 +119,15 @@ def _taxi_probe() -> pl.DataFrame:
     )
 
 
-@pytest.fixture(scope="module")
-def taxi() -> tuple[pl.DataFrame, np.ndarray]:
+def nyc_taxi(model: Any) -> OodCase:
     rng = np.random.default_rng(0)
     df = _taxi(1500, rng)
     feats = TaxiFeatures().transform(df)
     y = np.log1p(
         120 + 150 * feats["haversine_km"].to_numpy() + 30 * np.isin(feats["hour"], [8, 17])
     ) + rng.normal(0, 0.1, len(df))
-    return df, y
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        lambda: xgb.XGBRegressor(n_estimators=40, max_depth=5, learning_rate=0.2),
-        lambda: lgb.LGBMRegressor(n_estimators=40, num_leaves=15, verbose=-1),
-    ],
-    ids=["xgboost", "lightgbm"],
-)
-def test_nyc_taxi_trip_duration(model: Any, taxi: Any, ood_parity: Any) -> None:
-    df, y = taxi
-    pipe = Pipeline([("features", TaxiFeatures()), ("model", model())]).fit(df, y)
-    _report(f"NYC Taxi ({type(pipe[-1]).__name__})", ood_parity(pipe, _taxi_probe()))
+    pipe = Pipeline([("features", TaxiFeatures()), ("model", model)]).fit(df, y)
+    return OodCase(2, f"NYC Taxi ({type(model).__name__})", pipe, _taxi_probe())
 
 
 # --------------------------------------------------------------------------- Ames Housing
@@ -227,12 +209,7 @@ def _ames_pre() -> ColumnTransformer:
     )
 
 
-@pytest.mark.parametrize(
-    "model",
-    [lambda: Ridge(alpha=1.0), lambda: xgb.XGBRegressor(n_estimators=40, max_depth=4)],
-    ids=["ridge", "xgboost"],
-)
-def test_ames_housing(model: Any, ood_parity: Any) -> None:
+def ames_housing(model: Any) -> OodCase:
     rng = np.random.default_rng(1)
     df = _ames(1200, rng)
     f = AmesFeatures().transform(df)
@@ -243,9 +220,9 @@ def test_ames_housing(model: Any, ood_parity: Any) -> None:
         - 0.003 * f["age"].to_numpy()
         + rng.normal(0, 0.1, len(df))
     )
-    pipe = Pipeline([("features", AmesFeatures()), ("pre", _ames_pre()), ("model", model())])
+    pipe = Pipeline([("features", AmesFeatures()), ("pre", _ames_pre()), ("model", model)])
     pipe.fit(df, y)
-    _report(f"Ames Housing ({type(pipe[-1]).__name__})", ood_parity(pipe, _ames_probe()))
+    return OodCase(2, f"Ames Housing ({type(model).__name__})", pipe, _ames_probe())
 
 
 # --------------------------------------------------------------------------- Telco Churn
@@ -304,7 +281,7 @@ def _telco_probe() -> pl.DataFrame:
     return pl.concat([df, extra])
 
 
-def test_telco_customer_churn(ood_parity: Any) -> None:
+def telco_churn() -> OodCase:
     rng = np.random.default_rng(2)
     df = _telco(1500, rng)
     f = TelcoFeatures().transform(df)
@@ -331,7 +308,8 @@ def test_telco_customer_churn(ood_parity: Any) -> None:
     )
     model = xgb.XGBClassifier(n_estimators=40, max_depth=4)
     pipe = Pipeline([("features", TelcoFeatures()), ("pre", pre), ("model", model)]).fit(df, y)
-    _report("Telco Customer Churn (XGBClassifier)", ood_parity(pipe, _telco_probe()))
+    label = "Telco Customer Churn (XGBClassifier)"
+    return OodCase(2, label, pipe, _telco_probe())
 
 
 # --------------------------------------------------------------------------- Spaceship Titanic
@@ -389,7 +367,7 @@ def _spaceship_probe() -> pl.DataFrame:
     return pl.concat([df, extra])
 
 
-def test_spaceship_titanic(ood_parity: Any) -> None:
+def spaceship_titanic() -> OodCase:
     rng = np.random.default_rng(3)
     df = _spaceship(1500, rng)
     f = SpaceshipFeatures().transform(df)
@@ -413,4 +391,24 @@ def test_spaceship_titanic(ood_parity: Any) -> None:
     model = lgb.LGBMClassifier(n_estimators=40, num_leaves=15, verbose=-1)
     pipe = Pipeline([("features", SpaceshipFeatures()), ("pre", pre), ("model", model)])
     pipe.fit(df, y)
-    _report("Spaceship Titanic (LGBMClassifier)", ood_parity(pipe, _spaceship_probe()))
+    label = "Spaceship Titanic (LGBMClassifier)"
+    return OodCase(2, label, pipe, _spaceship_probe())
+
+
+CASES: dict[str, Builder] = {
+    "nyc_taxi_xgboost": lambda: nyc_taxi(
+        xgb.XGBRegressor(n_estimators=40, max_depth=5, learning_rate=0.2)
+    ),
+    "nyc_taxi_lightgbm": lambda: nyc_taxi(
+        lgb.LGBMRegressor(n_estimators=40, num_leaves=15, verbose=-1)
+    ),
+    "ames_ridge": lambda: ames_housing(Ridge(alpha=1.0)),
+    "ames_xgboost": lambda: ames_housing(xgb.XGBRegressor(n_estimators=40, max_depth=4)),
+    "telco_churn": telco_churn,
+    "spaceship_titanic": spaceship_titanic,
+}
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_case(name: str) -> None:
+    print_result(run_case(CASES[name]()))

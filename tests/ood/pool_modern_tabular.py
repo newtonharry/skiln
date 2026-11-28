@@ -9,7 +9,7 @@
    XGBoost and LightGBM, classification and regression.
 
 Parity is checked on ``pipe[:-1].transform`` and on the full pipeline under
-``verify="adversarial"`` in ``onnx-strict`` (``tests/ood/conftest.py``).
+``verify="adversarial"`` in ``onnx-strict`` (``tests/ood/harness.py``).
 """
 
 from __future__ import annotations
@@ -38,13 +38,9 @@ from sklearn.preprocessing import (
     StandardScaler,
 )
 
+from tests.ood.harness import Builder, OodCase, print_result, run_case
+
 pytestmark = pytest.mark.ood
-
-
-def _report(name: str, results: list[Any]) -> None:
-    print(f"\n[OOD pool 3] {name}")
-    for r in results:
-        print(f"  {r}")
 
 
 class PolarsStep(BaseEstimator, TransformerMixin):
@@ -144,8 +140,7 @@ def _delivery_probe() -> pl.DataFrame:
     return pl.concat([df, extra])
 
 
-@pytest.mark.parametrize("task", ["classifier", "regressor"])
-def test_join_when_hour_replace_lightgbm(task: str, ood_parity: Any) -> None:
+def delivery_join(task: str) -> OodCase:
     rng = np.random.default_rng(4)
     df = _deliveries(2000, rng)
     f = DeliveryFeatures().transform(df)
@@ -163,9 +158,8 @@ def test_join_when_hour_replace_lightgbm(task: str, ood_parity: Any) -> None:
         model = lgb.LGBMRegressor(n_estimators=40, num_leaves=15, verbose=-1)
         y = minutes
     pipe = Pipeline([("features", DeliveryFeatures()), ("model", model)]).fit(df, y)
-    _report(
-        f"join + when/then + dt.hour + replace -> LGBM {task}", ood_parity(pipe, _delivery_probe())
-    )
+    label = f"join + when/then + dt.hour + replace -> LGBM {task}"
+    return OodCase(3, label, pipe, _delivery_probe())
 
 
 # --------------------------------------------------------------------------- 2. skrub
@@ -208,7 +202,7 @@ def _employees_probe() -> pd.DataFrame:
     return pd.concat([df, extra], ignore_index=True)
 
 
-def test_skrub_table_vectorizer_hgb(ood_parity: Any) -> None:
+def skrub_table_vectorizer() -> OodCase:
     rng = np.random.default_rng(5)
     df = _employees(1500, rng)
     y = (
@@ -220,10 +214,8 @@ def test_skrub_table_vectorizer_hgb(ood_parity: Any) -> None:
     )
     pipe = make_pipeline(skrub.TableVectorizer(), HistGradientBoostingRegressor(max_iter=40))
     pipe.fit(df, y)
-    _report(
-        "skrub TableVectorizer -> HistGradientBoostingRegressor",
-        ood_parity(pipe, _employees_probe()),
-    )
+    label = "skrub TableVectorizer -> HistGradientBoostingRegressor"
+    return OodCase(3, label, pipe, _employees_probe())
 
 
 # --------------------------------------------------------------------------- 3. mixed sweep
@@ -272,7 +264,7 @@ class ShopFeatures(PolarsStep):
         ).drop("member_since")
 
 
-def _sweep_shop_logreg(rng: np.random.Generator) -> tuple[Any, Any, Any]:
+def _sweep_shop_logreg(rng: np.random.Generator) -> OodCase:
     df = _shop(1200, rng)
     y = rng.integers(0, 3, len(df))
     pre = ColumnTransformer(
@@ -288,14 +280,13 @@ def _sweep_shop_logreg(rng: np.random.Generator) -> tuple[Any, Any, Any]:
     pipe = Pipeline(
         [("features", ShopFeatures()), ("pre", pre), ("model", LogisticRegression(max_iter=500))]
     )
-    return (
-        pipe.fit(df, y),
-        _shop_probe(),
-        "Polars (strip/lower fused into OneHotEncoder, strptime) -> LogisticRegression multiclass",
+    label = (
+        "Polars (strip/lower fused into OneHotEncoder, strptime) -> LogisticRegression multiclass"
     )
+    return OodCase(3, label, pipe.fit(df, y), _shop_probe())
 
 
-def _sweep_pandas_xgb_multiclass(rng: np.random.Generator) -> tuple[Any, Any, Any]:
+def _sweep_pandas_xgb_multiclass(rng: np.random.Generator) -> OodCase:
     n = 1200
     df = pd.DataFrame(
         {
@@ -336,7 +327,8 @@ def _sweep_pandas_xgb_multiclass(rng: np.random.Generator) -> tuple[Any, Any, An
         ],
         ignore_index=True,
     )
-    return pipe.fit(df, y), probe, "pandas -> ColumnTransformer -> XGBClassifier multi:softprob"
+    label = "pandas -> ColumnTransformer -> XGBClassifier multi:softprob"
+    return OodCase(3, label, pipe.fit(df, y), probe)
 
 
 class VisitFeatures(PolarsStep):
@@ -369,7 +361,7 @@ def _visits(n: int, rng: np.random.Generator) -> pl.DataFrame:
     )
 
 
-def _sweep_visits_lgbm_poisson(rng: np.random.Generator) -> tuple[Any, Any, Any]:
+def _sweep_visits_lgbm_poisson(rng: np.random.Generator) -> OodCase:
     df = _visits(1500, rng)
     f = VisitFeatures().transform(df)
     y = rng.poisson(np.exp(0.5 + 0.05 * f["pages"].to_numpy() + 0.3 * f["weekend"].to_numpy()))
@@ -399,14 +391,11 @@ def _sweep_visits_lgbm_poisson(rng: np.random.Generator) -> tuple[Any, Any, Any]
             ),
         ]
     )
-    return (
-        pipe.fit(df, y),
-        probe,
-        "Polars (ISO strptime with Z, clip, log1p, replace_strict) -> LGBMRegressor poisson",
-    )
+    label = "Polars (ISO strptime with Z, clip, log1p, replace_strict) -> LGBMRegressor poisson"
+    return OodCase(3, label, pipe.fit(df, y), probe)
 
 
-def _sweep_numpy_xgb_gamma(rng: np.random.Generator) -> tuple[Any, Any, Any]:
+def _sweep_numpy_xgb_gamma(rng: np.random.Generator) -> OodCase:
     X = rng.normal(size=(1200, 5)) * [1, 10, 0.1, 100, 3]
     X[rng.random(X.shape) < 0.05] = np.nan
     y = np.exp(0.3 * np.nan_to_num(X[:, 0]) + 0.01 * np.nan_to_num(X[:, 1])) + 0.1
@@ -420,7 +409,8 @@ def _sweep_numpy_xgb_gamma(rng: np.random.Generator) -> tuple[Any, Any, Any]:
         [X[:40], [[np.nan] * 5, [1e6, -1e6, 0, 0, 0], [0, 0, 1e-300, -1e-300, np.inf]]]
     )
     probe = probe[~np.isinf(probe).any(axis=1)]  # StandardScaler rejects inf
-    return pipe.fit(X, y), probe, "numpy -> StandardScaler -> XGBRegressor reg:gamma"
+    label = "numpy -> StandardScaler -> XGBRegressor reg:gamma"
+    return OodCase(3, label, pipe.fit(X, y), probe)
 
 
 class CreditFeatures(PolarsStep):
@@ -452,7 +442,7 @@ def _credit(n: int, rng: np.random.Generator) -> pl.DataFrame:
     return df.with_columns(income=pl.when(pl.int_range(n) % 11 == 0).then(None).otherwise("income"))
 
 
-def _sweep_credit_lgbm_binary(rng: np.random.Generator) -> tuple[Any, Any, Any]:
+def _sweep_credit_lgbm_binary(rng: np.random.Generator) -> OodCase:
     df = _credit(1500, rng)
     f = CreditFeatures().transform(df)
     y = (
@@ -488,29 +478,11 @@ def _sweep_credit_lgbm_binary(rng: np.random.Generator) -> tuple[Any, Any, Any]:
             ),
         ]
     )
-    return (
-        pipe.fit(df, y),
-        probe,
-        "Polars (horizontal ops, fill_null(expr), strip/upper fused into OHE) -> LGBMClassifier",
-    )
+    label = "Polars (horizontal ops, fill_null(expr), strip/upper fused into OHE) -> LGBMClassifier"
+    return OodCase(3, label, pipe.fit(df, y), probe)
 
 
-SWEEP: dict[str, Callable[[np.random.Generator], tuple[Any, Any, str]]] = {
-    "shop_logreg": _sweep_shop_logreg,
-    "pandas_xgb_multiclass": _sweep_pandas_xgb_multiclass,
-    "visits_lgbm_poisson": _sweep_visits_lgbm_poisson,
-    "numpy_xgb_gamma": _sweep_numpy_xgb_gamma,
-    "credit_lgbm_binary": _sweep_credit_lgbm_binary,
-}
-
-
-@pytest.mark.parametrize("case", list(SWEEP))
-def test_mixed_type_sweep(case: str, ood_parity: Any) -> None:
-    pipe, probe, label = SWEEP[case](np.random.default_rng(100 + list(SWEEP).index(case)))
-    _report(label, ood_parity(pipe, probe))
-
-
-def test_function_transformer_lambda_with_polars(ood_parity: Any) -> None:
+def polars_lambda() -> OodCase:
     """A FunctionTransformer wrapping a Polars lambda is a Polars step, not an opaque UDF."""
     rng = np.random.default_rng(6)
     df = _visits(800, rng)
@@ -519,7 +491,32 @@ def test_function_transformer_lambda_with_polars(ood_parity: Any) -> None:
         lambda d: d.select(pages=pl.col("pages") * 2, dwell=pl.col("dwell_s").sqrt())
     )
     pipe = Pipeline([("features", step), ("model", lgb.LGBMRegressor(n_estimators=10, verbose=-1))])
-    _report(
-        "FunctionTransformer(polars lambda) -> LGBMRegressor",
-        ood_parity(pipe.fit(df, y), df.head(40)),
-    )
+    label = "FunctionTransformer(polars lambda) -> LGBMRegressor"
+    return OodCase(3, label, pipe.fit(df, y), df.head(40))
+
+
+SWEEP: dict[str, Callable[[np.random.Generator], OodCase]] = {
+    "shop_logreg": _sweep_shop_logreg,
+    "pandas_xgb_multiclass": _sweep_pandas_xgb_multiclass,
+    "visits_lgbm_poisson": _sweep_visits_lgbm_poisson,
+    "numpy_xgb_gamma": _sweep_numpy_xgb_gamma,
+    "credit_lgbm_binary": _sweep_credit_lgbm_binary,
+}
+
+
+def _seeded(seed: int, sweep: Callable[[np.random.Generator], OodCase]) -> Builder:
+    return lambda: sweep(np.random.default_rng(seed))
+
+
+CASES: dict[str, Builder] = {
+    "delivery_join_classifier": lambda: delivery_join("classifier"),
+    "delivery_join_regressor": lambda: delivery_join("regressor"),
+    "skrub_table_vectorizer": skrub_table_vectorizer,
+    **{name: _seeded(100 + i, sweep) for i, (name, sweep) in enumerate(SWEEP.items())},
+    "polars_lambda": polars_lambda,
+}
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_case(name: str) -> None:
+    print_result(run_case(CASES[name]()))
