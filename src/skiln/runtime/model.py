@@ -13,6 +13,7 @@ Graph I/O conventions (fixed by manifest schema 1.0):
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -22,13 +23,18 @@ import numpy as np
 import onnxruntime as ort
 
 from skiln.ir.types import ColumnSchema, DType
-from skiln.runtime.bundle import read_bundle, write_bundle
+from skiln.runtime.bundle import BundleIntegrityError, read_bundle, write_bundle
 from skiln.runtime.manifest import BundleManifest
 
 PREDICTION = "prediction"
 LABEL = "label"
 PROBABILITIES = "probabilities"
 TRANSFORMED = "transformed"
+TASK_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "regression": (PREDICTION,),
+    "classification": (LABEL, PROBABILITIES),
+    "transform": (TRANSFORMED,),
+}
 
 _NP_DTYPES: dict[DType, np.dtype[Any]] = {
     DType.FLOAT64: np.dtype(np.float64),
@@ -39,6 +45,7 @@ _NP_DTYPES: dict[DType, np.dtype[Any]] = {
     DType.STRING: np.dtype(object),
 }
 _FLOATS = (DType.FLOAT64, DType.FLOAT32)
+_NUMBER_TYPES = (int, float, np.integer, np.floating, np.bool_)  # Python bool is an int
 
 
 class InputValidationError(ValueError):
@@ -80,9 +87,16 @@ class PortableModel:
             got = sorted(i.name for i in session.get_inputs())
             mismatch = len(got) != 1 if schema.kind == "ndarray" else got != sorted(schema.names)
             if mismatch:
-                raise InputValidationError(
+                raise BundleIntegrityError(
                     f"graph inputs {got} do not match the manifest {schema.kind} input schema "
                     f"{list(schema.names)}"
+                )
+            outputs = sorted(o.name for o in session.get_outputs())
+            expected = sorted(TASK_OUTPUTS[self.manifest.task])
+            if outputs != expected:
+                raise BundleIntegrityError(
+                    f"graph outputs {outputs} do not match the outputs a "
+                    f"{self.manifest.task} bundle must have: {expected}"
                 )
             self._session = session
         return self._session
@@ -119,11 +133,14 @@ class PortableModel:
     def _feeds(self, X: Any) -> dict[str, np.ndarray[Any, Any]]:
         schema = self.manifest.input_schema
         columns = _columns(X, schema.columns)
+        coerced = {c.name: _coerce(columns[c.name], c) for c in schema.columns}
+        lengths = {name: len(values) for name, values in coerced.items()}
+        if len(set(lengths.values())) > 1:
+            raise InputValidationError(f"input columns must all have the same length: {lengths}")
         if schema.kind == "dataframe":
-            return {c.name: _coerce(columns[c.name], c) for c in schema.columns}
-        coerced = [_coerce(columns[c.name], c) for c in schema.columns]
+            return coerced
         (input_name,) = (i.name for i in self.session.get_inputs())
-        return {input_name: np.stack(coerced, axis=1)}
+        return {input_name: np.stack(list(coerced.values()), axis=1)}
 
     # ------------------------------------------------------------------ persistence
 
@@ -148,8 +165,8 @@ def _columns(X: Any, schema: tuple[ColumnSchema, ...]) -> dict[str, Any]:
     """Split ``X`` into ``{column name: 1-D values}`` for every schema column.
 
     Accepts a 2-D array (columns by position), a mapping of arrays, or any DataFrame-like
-    object with ``.columns`` and ``df[name]`` (polars, pandas, pyarrow). Extra columns in a
-    mapping or DataFrame are ignored.
+    object with ``.columns`` and ``df[name]`` (polars, pandas). Extra columns in a mapping
+    or DataFrame are ignored.
     """
     names = [c.name for c in schema]
     if isinstance(X, Mapping) or hasattr(X, "columns"):
@@ -180,26 +197,81 @@ def _coerce(values: Any, col: ColumnSchema) -> np.ndarray[Any, Any]:
         raise InputValidationError(f"column {col.name!r} must be 1-D, got shape {arr.shape}")
     if col.dtype is DType.STRING:
         return _coerce_strings(arr, col)
-    if arr.dtype == object:  # e.g. a nullable column read as Python objects; None -> NaN
-        try:
-            arr = np.array([np.nan if v is None else v for v in arr], dtype=np.float64)
-        except (TypeError, ValueError) as exc:
-            raise InputValidationError(f"column {col.name!r} is not numeric: {exc}") from exc
+    if arr.dtype == object:
+        return _coerce_objects(arr, col)
     if arr.dtype.kind not in "biuf":
         raise InputValidationError(f"column {col.name!r} must be numeric, got {arr.dtype}")
-    target = _NP_DTYPES[col.dtype]
     if col.dtype in _FLOATS:
-        out = arr.astype(target)
-        if not col.nullable and np.isnan(out).any():
-            raise InputValidationError(f"column {col.name!r} is not nullable but contains NaN")
-        return out
+        return _coerce_floats(arr, col)
+    if col.dtype is DType.BOOL:
+        if not np.isin(arr, (0, 1)).all():
+            raise InputValidationError(f"column {col.name!r} (bool) contains values other than 0/1")
+        return arr.astype(np.bool_)
+    if arr.dtype.kind == "b":
+        raise InputValidationError(f"column {col.name!r} ({col.dtype}) got bool values")
     if arr.dtype.kind == "f" and not _integral(arr):
         raise InputValidationError(
             f"column {col.name!r} ({col.dtype}) contains nulls, NaN or non-integer values"
         )
-    if col.dtype is DType.BOOL and not np.isin(arr, (0, 1)).all():
-        raise InputValidationError(f"column {col.name!r} (bool) contains values other than 0/1")
-    return arr.astype(target)
+    if arr.size:  # integral floats convert to int exactly, so the bounds check is exact
+        _check_int_range(int(arr.min()), int(arr.max()), col)
+    return arr.astype(_NP_DTYPES[col.dtype])
+
+
+def _coerce_floats(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
+    target = _NP_DTYPES[col.dtype]
+    if target == np.float32 and arr.dtype.kind == "f":
+        limit = np.finfo(np.float32).max
+        if (np.isfinite(arr) & (np.abs(arr) > limit)).any():
+            raise InputValidationError(
+                f"column {col.name!r} (float32) has finite values beyond +/-{limit:.6e}"
+            )
+    out = arr.astype(target)
+    if not col.nullable and np.isnan(out).any():
+        raise InputValidationError(f"column {col.name!r} is not nullable but contains NaN")
+    return out
+
+
+def _coerce_objects(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
+    """An object column of Python/NumPy scalars, e.g. a nullable column read as objects.
+
+    Checked value by value, so strings are never parsed as numbers and integers are never
+    routed through float64 (which would round values beyond 2**53).
+    """
+    values = list(arr)
+    for v in values:
+        if not (_is_null(v) or isinstance(v, _NUMBER_TYPES)):
+            raise InputValidationError(
+                f"column {col.name!r} must be numeric, got {type(v).__name__} value {v!r}"
+            )
+    if col.dtype in _FLOATS:
+        try:
+            floats = [math.nan if _is_null(v) else float(v) for v in values]
+        except OverflowError as exc:
+            raise InputValidationError(f"column {col.name!r} has a value beyond float64") from exc
+        return _coerce_floats(np.array(floats, dtype=np.float64), col)
+    if any(_is_null(v) for v in values):
+        raise InputValidationError(f"column {col.name!r} ({col.dtype}) contains nulls")
+    if col.dtype is DType.BOOL:
+        if not all(v in (0, 1) for v in values):
+            raise InputValidationError(f"column {col.name!r} (bool) contains values other than 0/1")
+        return np.array([bool(v) for v in values], dtype=np.bool_)
+    if any(isinstance(v, bool | np.bool_) for v in values):
+        raise InputValidationError(f"column {col.name!r} ({col.dtype}) got bool values")
+    if not all(isinstance(v, int | np.integer) or float(v).is_integer() for v in values):
+        raise InputValidationError(f"column {col.name!r} ({col.dtype}) has non-integer values")
+    ints = [int(v) for v in values]
+    if ints:
+        _check_int_range(min(ints), max(ints), col)
+    return np.array(ints, dtype=_NP_DTYPES[col.dtype])
+
+
+def _check_int_range(lo: int, hi: int, col: ColumnSchema) -> None:
+    info = np.iinfo(_NP_DTYPES[col.dtype])
+    if lo < info.min or hi > info.max:
+        raise InputValidationError(
+            f"column {col.name!r} ({col.dtype}) has values outside [{info.min}, {info.max}]"
+        )
 
 
 def _integral(arr: np.ndarray[Any, Any]) -> bool:
@@ -207,11 +279,20 @@ def _integral(arr: np.ndarray[Any, Any]) -> bool:
     return bool(np.all(np.isfinite(arr)) and np.all(arr == np.round(arr)))
 
 
+def _is_null(v: object) -> bool:
+    """None, NaN, or ``pandas.NA`` (duck-typed: serving never imports pandas)."""
+    if v is None or type(v).__name__ == "NAType":
+        return True
+    return isinstance(v, float | np.floating) and math.isnan(v)
+
+
 def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
-    if arr.dtype.kind not in "USO":
+    if arr.size == 0:  # an empty list arrives as float64; nothing to check
+        return np.empty(0, dtype=object)
+    if arr.dtype.kind not in "UTO":  # T: NumPy 2 StringDType
         raise InputValidationError(f"column {col.name!r} must be strings, got {arr.dtype}")
     out = arr.astype(object)
-    if any(v is None for v in out):
+    if any(_is_null(v) for v in out):
         # shortcut: string nulls are rejected; define a null token in the compiler (Milestone 1).
         raise InputValidationError(f"column {col.name!r} (string) contains nulls")
     if not all(isinstance(v, str) for v in out):

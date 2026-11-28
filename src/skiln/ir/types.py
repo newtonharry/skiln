@@ -98,6 +98,8 @@ class OutputSchema:
     def __post_init__(self) -> None:
         if not self.names:
             raise ValueError("output schema needs at least one name")
+        if any(not name for name in self.names):
+            raise ValueError(f"output names must be non-empty strings, got {self.names!r}")
         _check_shape(self.shape)
 
 

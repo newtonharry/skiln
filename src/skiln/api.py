@@ -8,6 +8,7 @@ inside ``export``/``check``.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from skiln.ir.diagnostics import PortabilityReport
@@ -50,6 +51,11 @@ def check(
     raise NotImplementedError("Implemented in Milestone 1")
 
 
-def load(path: str | os.PathLike[str]) -> PortableModel:
-    """Load a saved bundle after verifying its manifest and artifact hashes."""
-    return load_bundle(path)
+def load(
+    path: str | os.PathLike[str], *, providers: Sequence[str] = ("CPUExecutionProvider",)
+) -> PortableModel:
+    """Load a saved bundle after verifying its manifest and artifact hashes.
+
+    ``providers`` are the ONNX Runtime execution providers for the inference session.
+    """
+    return load_bundle(path, providers=providers)

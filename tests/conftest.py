@@ -127,3 +127,79 @@ def classifier_model() -> PortableModel:
         classes=(0, 1),
     )
     return PortableModel(onnx_bytes, manifest)
+
+
+@pytest.fixture
+def integer_model() -> PortableModel:
+    """dataframe n: int64, k: int32, flag: bool -> transformed[N, 3] int64 (exact identity)."""
+    onnx_bytes = make_model(
+        [
+            helper.make_node("Cast", ["k"], ["k64"], to=TensorProto.INT64),
+            helper.make_node("Cast", ["flag"], ["flag64"], to=TensorProto.INT64),
+            *(
+                helper.make_node("Unsqueeze", [name, "axis1"], [f"{name}c"])
+                for name in ("n", "k64", "flag64")
+            ),
+            helper.make_node("Concat", ["nc", "k64c", "flag64c"], ["transformed"], axis=1),
+        ],
+        [
+            _vi("n", TensorProto.INT64, ["N"]),
+            _vi("k", TensorProto.INT32, ["N"]),
+            _vi("flag", TensorProto.BOOL, ["N"]),
+        ],
+        [_vi("transformed", TensorProto.INT64, ["N", 3])],
+        {"axis1": np.array([1], dtype=np.int64)},
+    )
+    manifest = BundleManifest(
+        input_schema=InputSchema(
+            columns=(
+                ColumnSchema("n", DType.INT64),
+                ColumnSchema("k", DType.INT32),
+                ColumnSchema("flag", DType.BOOL),
+            ),
+            kind="dataframe",
+        ),
+        output_schema=OutputSchema(names=("n", "k", "flag"), dtype=DType.INT64, shape=("N", 3)),
+        task="transform",
+    )
+    return PortableModel(onnx_bytes, manifest)
+
+
+@pytest.fixture
+def string_label_model() -> PortableModel:
+    """The classifier graph with ArgMax mapped to string labels by ai.onnx.ml LabelEncoder."""
+    onnx_bytes = make_model(
+        [
+            helper.make_node("MatMul", ["X", "W"], ["xw"]),
+            helper.make_node("Add", ["xw", "B"], ["z"]),
+            helper.make_node("Sigmoid", ["z"], ["p"]),
+            helper.make_node("Sub", ["one", "p"], ["q"]),
+            helper.make_node("Concat", ["q", "p"], ["probabilities"], axis=1),
+            helper.make_node("ArgMax", ["probabilities"], ["index"], axis=1, keepdims=0),
+            helper.make_node(
+                "LabelEncoder",
+                ["index"],
+                ["label"],
+                domain="ai.onnx.ml",
+                keys_int64s=[0, 1],
+                values_strings=["cheap", "dear"],
+                default_string="",
+            ),
+        ],
+        [_vi("X", TensorProto.DOUBLE, ["N", 2])],
+        [
+            _vi("label", TensorProto.STRING, ["N"]),
+            _vi("probabilities", TensorProto.DOUBLE, ["N", 2]),
+        ],
+        {"W": W, "B": B, "one": np.array(1.0)},
+    )
+    manifest = BundleManifest(
+        input_schema=InputSchema(
+            columns=(ColumnSchema("x0", DType.FLOAT64), ColumnSchema("x1", DType.FLOAT64)),
+            kind="ndarray",
+        ),
+        output_schema=OutputSchema(names=("label",), dtype=DType.STRING, shape=("N",)),
+        task="classification",
+        classes=("cheap", "dear"),
+    )
+    return PortableModel(onnx_bytes, manifest)

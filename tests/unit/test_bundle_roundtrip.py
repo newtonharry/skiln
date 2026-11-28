@@ -201,7 +201,7 @@ def test_graph_inputs_must_match_manifest(
     transform_model: PortableModel, regression_model: PortableModel
 ) -> None:
     mismatched = PortableModel(regression_model.onnx_bytes, transform_model.manifest)
-    with pytest.raises(InputValidationError, match="graph inputs"):
+    with pytest.raises(BundleIntegrityError, match="graph inputs"):
         mismatched.transform({"a": [1.0], "city": ["syd"]})
 
 
@@ -231,7 +231,7 @@ def test_serving_load_imports_no_compiler_stack(
         import numpy as np
         import skiln.runtime
         import skiln
-        model = skiln.load({str(bundle)!r})
+        model = skiln.load({str(bundle)!r}, providers=["CPUExecutionProvider"])
         print(model.predict(np.ones((2, 2))).tolist())
         banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub"}}
         print(sorted(m for m in sys.modules if m.split(".")[0] in banned))

@@ -35,6 +35,7 @@ model = skiln.export(
 
 # Serving side (works now): imports only onnxruntime + numpy
 model = skiln.load("bundles/price_v1")  # verifies the manifest and SHA-256 of every file
+# skiln.load(path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]) also works
 model.predict(polars_df)  # also accepts a numpy array, dict of arrays, pandas
 ```
 
@@ -59,7 +60,10 @@ price_v1/
 ```
 
 Bundles are written atomically. `load` rejects a bundle whose files have been
-tampered with or truncated, or whose manifest uses an unknown schema version. The
+tampered with or truncated, are symlinks, or whose manifest uses an unknown schema
+version. Inputs are checked against the manifest's input schema before inference:
+mismatched column lengths, strings in numeric columns, nulls in non-nullable columns
+and out-of-range integers raise `skiln.InputValidationError` instead of being coerced. The
 manifest JSON Schema is `skiln.runtime.MANIFEST_JSON_SCHEMA_V1`.
 
 ## Targets

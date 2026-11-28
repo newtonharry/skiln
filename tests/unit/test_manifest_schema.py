@@ -97,7 +97,7 @@ def _mutations() -> list[tuple[str, Any]]:
 
         return f
 
-    return [
+    cases: list[tuple[str, Any]] = [
         ("bad schema_version", put("2.0", "schema_version")),
         ("numeric schema_version", put(1.0, "schema_version")),
         ("missing input_schema", drop("input_schema")),
@@ -121,13 +121,20 @@ def _mutations() -> list[tuple[str, Any]]:
         ("opset without ai.onnx", put({"ai.onnx.ml": 5}, "opsets")),
         ("classes on regression", put([0, 1], "classes")),
         ("classification without classes", put("classification", "task")),
+        ("bool classes", put("classification", "task"), put([True, False], "classes")),
+        ("mixed classes", put("classification", "task"), put([0, "a"], "classes")),
+        ("duplicate classes", put("classification", "task"), put(["a", "a"], "classes")),
+        ("mixed ndarray dtypes", put("ndarray", "input_schema", "kind")),
+        ("empty output name", put(["y", ""], "output_schema", "names")),
     ]
+    return [(label, list(mutations)) for label, *mutations in cases]
 
 
 @pytest.mark.parametrize(("label", "mutate"), _mutations(), ids=[m[0] for m in _mutations()])
-def test_invalid_manifests_rejected_by_schema_and_parser(label: str, mutate: Any) -> None:
+def test_invalid_manifests_rejected_by_schema_and_parser(label: str, mutate: list[Any]) -> None:
     data = copy.deepcopy(_manifest().to_dict())
-    mutate(data)
+    for mutation in mutate:
+        mutation(data)
     with pytest.raises(jsonschema.ValidationError):
         _validate(data)
     with pytest.raises(ManifestError):
@@ -154,3 +161,48 @@ def test_constructor_enforces_classification_contract() -> None:
         _manifest(classes=(0, 1))
     with pytest.raises(ManifestError, match="plain file name"):
         ArtifactEntry("dir/model.onnx", SHA, 1)
+
+
+def test_ndarray_schema_with_one_dtype_is_valid() -> None:
+    manifest = _manifest(
+        input_schema=InputSchema(
+            (ColumnSchema("a", DType.FLOAT32), ColumnSchema("b", DType.FLOAT32)), "ndarray"
+        )
+    )
+    _validate(manifest.to_dict())
+    assert BundleManifest.from_json(manifest.to_json()) == manifest
+
+
+@pytest.mark.parametrize(
+    ("classes", "match"),
+    [
+        ((True, False), "not bool"),
+        ((0, "a"), "all int or all str"),
+        ((1, 1), "unique"),
+        (("a", "b", "a"), "unique"),
+        ((), "non-empty"),
+    ],
+)
+def test_constructor_validates_classes(classes: tuple[Any, ...], match: str) -> None:
+    with pytest.raises(ManifestError, match=match):
+        _manifest(task="classification", classes=classes)
+
+
+@pytest.mark.parametrize("field", ["sha256", "path"])
+def test_trailing_newline_is_not_a_valid_hash_or_path(field: str) -> None:
+    data = _manifest().to_dict()
+    data["artifacts"]["model"][field] += "\n"
+    with pytest.raises(ManifestError):
+        BundleManifest.from_dict(data)
+    with pytest.raises(ManifestError):
+        ArtifactEntry(**data["artifacts"]["model"])
+
+
+def test_to_json_refuses_non_finite_metadata() -> None:
+    with pytest.raises(ValueError, match="JSON compliant"):
+        _manifest(metadata={"r2": float("nan")}).to_json()
+
+
+def test_output_names_must_be_non_empty() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        OutputSchema(("y", ""), DType.FLOAT64, ("N",))

@@ -1,0 +1,264 @@
+"""Inputs reach ONNX Runtime exactly, or fail with ``InputValidationError`` — never silently."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+
+import skiln
+from skiln.ir.types import ColumnSchema, DType
+from skiln.runtime import BundleIntegrityError, PortableModel
+from skiln.runtime.model import _coerce
+from tests.conftest import linear_reference
+
+pytestmark = pytest.mark.filterwarnings("error")  # a NumPy RuntimeWarning fails the test
+
+BIG = 2**60 + 1  # not representable in float64
+
+
+def _identity_rows(model: PortableModel, n: Any, k: Any, flag: Any) -> list[list[int]]:
+    return model.transform({"n": n, "k": k, "flag": flag}).tolist()  # type: ignore[no-any-return]
+
+
+# --------------------------------------------------------------------------- batch shape
+
+
+@pytest.mark.parametrize(
+    ("frame", "match"),
+    [
+        ({"x0": [1.0, 2.0, 3.0], "x1": [1.0]}, r"same length: \{'x0': 3, 'x1': 1\}"),
+        ({"x0": [1.0, 2.0], "x1": []}, r"same length: \{'x0': 2, 'x1': 0\}"),
+    ],
+)
+def test_ndarray_schema_rejects_mismatched_column_lengths(
+    regression_model: PortableModel, frame: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(skiln.InputValidationError, match=match):
+        regression_model.predict(frame)
+
+
+def test_dataframe_schema_rejects_mismatched_column_lengths(
+    transform_model: PortableModel,
+) -> None:
+    """Without the check, ONNX Runtime would broadcast the length-1 column across N rows."""
+    with pytest.raises(skiln.InputValidationError, match=r"\{'a': 1, 'city': 3\}"):
+        transform_model.transform({"a": [1.0], "city": ["syd", "perth", "syd"]})
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_empty_and_single_row_batches(
+    n: int,
+    regression_model: PortableModel,
+    transform_model: PortableModel,
+    classifier_model: PortableModel,
+) -> None:
+    X = np.arange(2 * n, dtype=np.float64).reshape(n, 2)
+    np.testing.assert_array_equal(regression_model.predict(X), linear_reference(X))
+    assert regression_model.predict({"x0": X[:, 0], "x1": X[:, 1]}).shape == (n,)
+    assert classifier_model.predict_proba(X).shape == (n, 2)
+    assert classifier_model.predict(X).shape == (n,)
+    frame = {"a": [1.5] * n, "city": ["sydney"] * n}  # n=0: plain empty lists
+    np.testing.assert_array_equal(
+        transform_model.transform(frame), np.array([[3.0, 1.0]] * n).reshape(n, 2)
+    )
+    typed = pl.DataFrame(frame, schema={"a": pl.Float64, "city": pl.String})
+    assert transform_model.transform(typed).shape == (n, 2)
+
+
+# --------------------------------------------------------------------------- strings
+
+
+@pytest.mark.skipif(not hasattr(np.dtypes, "StringDType"), reason="NumPy 2 StringDType")
+def test_numpy_string_dtype_is_accepted(transform_model: PortableModel) -> None:
+    city = np.array(["sydney", "perth"], dtype=np.dtypes.StringDType())
+    np.testing.assert_array_equal(
+        transform_model.transform({"a": [1.0, 2.0], "city": city}), [[2.0, 1.0], [4.0, 0.0]]
+    )
+
+
+@pytest.mark.parametrize(
+    "city",
+    [
+        np.array(["syd", None], dtype=object),
+        np.array(["syd", np.nan], dtype=object),
+        pd.array(["syd", pd.NA], dtype="string"),
+        pd.Series(["syd", None], dtype=object),
+    ],
+    ids=["None", "NaN", "pd.NA", "pandas-object-None"],
+)
+def test_string_nulls_report_nulls(transform_model: PortableModel, city: Any) -> None:
+    with pytest.raises(skiln.InputValidationError, match=r"\(string\) contains nulls"):
+        transform_model.transform({"a": [1.0, 2.0], "city": city})
+
+
+def test_mixed_object_strings_are_rejected(transform_model: PortableModel) -> None:
+    with pytest.raises(skiln.InputValidationError, match="only str values"):
+        transform_model.transform({"a": [1.0, 2.0], "city": np.array(["syd", 3], dtype=object)})
+
+
+def test_string_labeled_classifier(string_label_model: PortableModel) -> None:
+    X = np.array([[0.0, 0.0], [-3.0, 0.0], [1.0, 2.0]])
+    labels = string_label_model.predict(X)
+    p = 1 / (1 + np.exp(-linear_reference(X)))
+    assert labels.tolist() == ["dear" if pi > 0.5 else "cheap" for pi in p]
+    np.testing.assert_allclose(string_label_model.predict_proba(X)[:, 1], p, rtol=1e-12)
+
+
+# --------------------------------------------------------------------------- numeric objects
+
+
+@pytest.mark.parametrize("bad", ["1.5", b"1.5", bytearray(b"1"), object(), "nan"], ids=repr)
+def test_object_columns_never_parse_strings_as_numbers(
+    regression_model: PortableModel, integer_model: PortableModel, bad: Any
+) -> None:
+    column = np.array([1.0, bad], dtype=object)
+    with pytest.raises(skiln.InputValidationError, match="must be numeric"):
+        regression_model.predict({"x0": column, "x1": [1.0, 2.0]})
+    with pytest.raises(skiln.InputValidationError, match="must be numeric"):
+        _identity_rows(integer_model, np.array([1, bad], dtype=object), [1, 2], [True, False])
+
+
+def test_int64_keeps_full_precision_from_every_container(integer_model: PortableModel) -> None:
+    expected = [[BIG, 7, 1], [-BIG, -7, 0]]
+    containers = [
+        np.array([BIG, -BIG], dtype=object),  # nullable column read as objects
+        [BIG, -BIG],
+        np.array([BIG, -BIG], dtype=np.int64),
+        pd.Series([BIG, -BIG], dtype="Int64"),
+        pl.Series([BIG, -BIG], dtype=pl.Int64),
+    ]
+    for n in containers:
+        assert _identity_rows(integer_model, n, [7, -7], [True, False]) == expected
+    frame = pd.DataFrame({"n": [BIG, -BIG], "k": [7, -7], "flag": [True, False]})
+    assert integer_model.transform(frame).tolist() == expected
+
+
+def test_object_numbers_with_nulls(
+    regression_model: PortableModel, integer_model: PortableModel
+) -> None:
+    pred = regression_model.predict({"x0": np.array([1, None], dtype=object), "x1": [0.0, 0.0]})
+    np.testing.assert_array_equal(pred, linear_reference(np.array([[1.0, 0.0], [np.nan, 0.0]])))
+    for nullish in (None, np.nan, pd.NA):
+        with pytest.raises(skiln.InputValidationError, match=r"\(int64\) contains nulls"):
+            _identity_rows(integer_model, np.array([1, nullish], dtype=object), [1, 2], [1, 0])
+
+
+def test_whole_floats_and_bools_in_object_columns(integer_model: PortableModel) -> None:
+    rows = _identity_rows(
+        integer_model,
+        np.array([3.0, np.int64(4)], dtype=object),
+        np.array([np.int32(5), 6], dtype=object),
+        np.array([True, 0], dtype=object),
+    )
+    assert rows == [[3, 5, 1], [4, 6, 0]]
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "flag", "match"),
+    [
+        (np.array([True, 1], dtype=object), [1, 2], [1, 0], r"\(int64\) got bool"),
+        (np.array([True, False]), [1, 2], [1, 0], r"\(int64\) got bool"),
+        (np.array([1.5, 1], dtype=object), [1, 2], [1, 0], "non-integer"),
+        ([1.5, 1.0], [1, 2], [1, 0], "non-integer"),
+        ([1, 2], [1, 2], np.array([2, 0], dtype=object), "other than 0/1"),
+        ([1, 2], [1, 2], [0.5, 1.0], "other than 0/1"),
+        ([1, 2], [1, 2], np.array([True, None], dtype=object), r"\(bool\) contains nulls"),
+    ],
+)
+def test_integer_and_bool_type_errors(
+    integer_model: PortableModel, n: Any, k: Any, flag: Any, match: str
+) -> None:
+    with pytest.raises(skiln.InputValidationError, match=match):
+        _identity_rows(integer_model, n, k, flag)
+
+
+# --------------------------------------------------------------------------- integer ranges
+
+I64_MIN, I64_MAX = -(2**63), 2**63 - 1
+I32_MIN, I32_MAX = -(2**31), 2**31 - 1
+
+
+@pytest.mark.parametrize(
+    "n",
+    [
+        [1e20, 0.0],
+        [2.0**63, 0.0],  # float(2**63 - 1) rounds up to 2**63: out of range
+        [-(2.0**63) - 2048.0, 0.0],  # next float below int64 min
+        np.array([I64_MAX + 1, 0], dtype=object),
+        np.array([I64_MIN - 1, 0], dtype=object),
+        [2**64, 0],  # NumPy keeps this as a Python int in an object array
+        np.array([np.iinfo(np.uint64).max, 0], dtype=np.uint64),
+    ],
+    ids=["1e20", "2.0**63", "below-min-float", "max+1", "min-1", "2**64", "uint64-max"],
+)
+def test_int64_overflow_is_rejected(integer_model: PortableModel, n: Any) -> None:
+    with pytest.raises(skiln.InputValidationError, match=r"\(int64\) has values outside"):
+        _identity_rows(integer_model, n, [1, 2], [1, 0])
+
+
+@pytest.mark.parametrize(
+    "k",
+    [
+        np.array([I32_MAX + 1, 0], dtype=np.int64),
+        np.array([I32_MIN - 1, 0], dtype=np.int64),
+        [2.0**31, 0.0],
+        np.array([I32_MAX + 1, 0], dtype=object),
+    ],
+    ids=["int64-max+1", "int64-min-1", "float-2**31", "object-max+1"],
+)
+def test_int32_overflow_is_rejected(integer_model: PortableModel, k: Any) -> None:
+    with pytest.raises(skiln.InputValidationError, match=r"\(int32\) has values outside"):
+        _identity_rows(integer_model, [1, 2], k, [1, 0])
+
+
+def test_integer_range_bounds_are_inclusive(integer_model: PortableModel) -> None:
+    rows = _identity_rows(
+        integer_model,
+        np.array([I64_MIN, I64_MAX], dtype=object),
+        np.array([I32_MIN, I32_MAX], dtype=np.int64),
+        [0, 1],
+    )
+    assert rows == [[I64_MIN, I32_MIN, 0], [I64_MAX, I32_MAX, 1]]
+    assert _identity_rows(integer_model, [-(2.0**63), 0.0], [1, 2], [0, 1])[0][0] == I64_MIN
+
+
+# --------------------------------------------------------------------------- floats
+
+
+def test_non_nullable_float_rejects_nan_and_float32_rejects_overflow() -> None:
+    strict = ColumnSchema("x", DType.FLOAT64, nullable=False)
+    with pytest.raises(skiln.InputValidationError, match="not nullable but contains NaN"):
+        _coerce([1.0, np.nan], strict)
+    with pytest.raises(skiln.InputValidationError, match="not nullable but contains NaN"):
+        _coerce(np.array([1.0, None], dtype=object), strict)
+    f32 = ColumnSchema("x", DType.FLOAT32)
+    with pytest.raises(skiln.InputValidationError, match=r"\(float32\) has finite values beyond"):
+        _coerce([1e300, 0.0], f32)
+    assert _coerce([np.inf, np.nan, 1.0], f32).dtype == np.float32
+    with pytest.raises(skiln.InputValidationError, match="beyond float64"):
+        _coerce(np.array([10**400], dtype=object), ColumnSchema("x", DType.FLOAT64))
+
+
+# --------------------------------------------------------------------------- graph outputs
+
+
+def test_graph_outputs_must_match_the_task(
+    regression_model: PortableModel,
+    classifier_model: PortableModel,
+    transform_model: PortableModel,
+) -> None:
+    for onnx_bytes, manifest in [
+        (regression_model.onnx_bytes, classifier_model.manifest),
+        (classifier_model.onnx_bytes, regression_model.manifest),
+    ]:
+        with pytest.raises(BundleIntegrityError, match="graph outputs"):
+            PortableModel(onnx_bytes, manifest).predict(np.ones((1, 2)))
+    as_regression = replace(transform_model.manifest, task="regression")
+    mislabeled = PortableModel(transform_model.onnx_bytes, as_regression)
+    with pytest.raises(BundleIntegrityError, match=r"must have: \[.prediction.\]"):
+        mislabeled.predict({"a": [1.0], "city": ["syd"]})

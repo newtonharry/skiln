@@ -40,8 +40,12 @@ DEFAULT_OPSETS: dict[str, int] = {"ai.onnx": 21, "ai.onnx.ml": 5}
 Task = Literal["regression", "classification", "transform"]
 TASKS: tuple[Task, ...] = ("regression", "classification", "transform")
 
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_ARTIFACT_PATH = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+# Python's ``$`` also matches before a trailing newline, so the Python regexes anchor with
+# ``\A``/``\Z``; the JSON Schema keeps ECMA-262 ``^``/``$``, where ``$`` means end of input.
+_SHA256_BODY = "[0-9a-f]{64}"
+_ARTIFACT_PATH_BODY = "[A-Za-z0-9_-][A-Za-z0-9._-]*"
+_SHA256 = re.compile(rf"\A{_SHA256_BODY}\Z")
+_ARTIFACT_PATH = re.compile(rf"\A{_ARTIFACT_PATH_BODY}\Z")
 _DTYPES = tuple(d.value for d in DType)
 
 
@@ -94,8 +98,7 @@ class BundleManifest:
             if isinstance(version, bool) or not isinstance(version, int) or version < 1:
                 raise ManifestError(f"opset version for {domain!r} must be an int >= 1")
         if self.task == "classification":
-            if not self.classes:
-                raise ManifestError("classification manifests need non-empty classes")
+            _check_classes(self.classes)
         elif self.classes is not None:
             raise ManifestError(f"classes must be None for task {self.task!r}")
 
@@ -131,7 +134,9 @@ class BundleManifest:
 
     def to_json(self) -> str:
         """Canonical JSON: sorted keys, 2-space indent, UTF-8, trailing newline."""
-        text = json.dumps(self.to_dict(), sort_keys=True, indent=2, ensure_ascii=False)
+        text = json.dumps(
+            self.to_dict(), sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False
+        )
         return text + "\n"
 
     @classmethod
@@ -180,9 +185,6 @@ class BundleManifest:
         classes = d["classes"]
         if classes is not None:
             classes = tuple(_list("classes", classes))
-            for c in classes:
-                if isinstance(c, bool) or not isinstance(c, int | str):
-                    raise ManifestError(f"classes entries must be int or str, got {c!r}")
         return cls(
             schema_version=d["schema_version"],
             skiln_version=_str("skiln_version", d["skiln_version"]),
@@ -229,6 +231,17 @@ def _check_version(version: object) -> None:
             f"unsupported manifest schema_version {version!r}; this skiln reads "
             f"{SCHEMA_VERSION!r}. Re-export the bundle or upgrade skiln."
         )
+
+
+def _check_classes(classes: object) -> None:
+    if not isinstance(classes, tuple) or not classes:
+        raise ManifestError("classification manifests need a non-empty tuple of classes")
+    if any(isinstance(c, bool) or not isinstance(c, int | str) for c in classes):
+        raise ManifestError(f"classes entries must be int or str (not bool), got {classes!r}")
+    if len({type(c) for c in classes}) > 1:
+        raise ManifestError(f"classes must be all int or all str, got {classes!r}")
+    if len(set(classes)) != len(classes):
+        raise ManifestError(f"classes must be unique, got {classes!r}")
 
 
 def _one_of(name: str, value: object, allowed: tuple[str, ...]) -> None:
@@ -298,8 +311,8 @@ _ARTIFACT = {
     "additionalProperties": False,
     "required": ["path", "sha256", "size_bytes"],
     "properties": {
-        "path": {"type": "string", "pattern": _ARTIFACT_PATH.pattern},
-        "sha256": {"type": "string", "pattern": _SHA256.pattern},
+        "path": {"type": "string", "pattern": f"^{_ARTIFACT_PATH_BODY}$"},
+        "sha256": {"type": "string", "pattern": f"^{_SHA256_BODY}$"},
         "size_bytes": {"type": "integer", "minimum": 0},
     },
 }
@@ -343,13 +356,29 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                     },
                 },
             },
+            # ndarray inputs share one dtype. Unique column names cannot be expressed in JSON
+            # Schema (uniqueItems compares whole objects); the parser enforces them.
+            "if": {"properties": {"kind": {"const": "ndarray"}}},
+            "then": {
+                "properties": {
+                    "columns": {
+                        "anyOf": [
+                            {"items": {"properties": {"dtype": {"const": d}}}} for d in _DTYPES
+                        ]
+                    }
+                }
+            },
         },
         "output_schema": {
             "type": "object",
             "additionalProperties": False,
             "required": ["names", "dtype", "shape"],
             "properties": {
-                "names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "names": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                },
                 "dtype": {"enum": list(_DTYPES)},
                 "shape": {"type": "array", "items": _DIM},
             },
@@ -362,11 +391,10 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
         "classes": {
             "oneOf": [
                 {"type": "null"},
-                {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                },
+                *(
+                    {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": t}}
+                    for t in ("integer", "string")
+                ),
             ]
         },
         "metadata": {"type": "object"},

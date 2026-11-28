@@ -9,13 +9,17 @@ from skiln.ir.diagnostics import (
     PortabilityReport,
     Severity,
 )
-from skiln.runtime.manifest import BundleManifest
-from skiln.runtime.model import PortableModel
+from skiln.runtime.bundle import BundleIntegrityError
+from skiln.runtime.manifest import BundleManifest, ManifestError
+from skiln.runtime.model import InputValidationError, PortableModel
 
 __all__ = [
+    "BundleIntegrityError",
     "BundleManifest",
     "Diagnostic",
     "DiagnosticCode",
+    "InputValidationError",
+    "ManifestError",
     "PortabilityError",
     "PortabilityReport",
     "PortableModel",

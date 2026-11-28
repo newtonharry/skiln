@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
@@ -45,9 +46,16 @@ def write_bundle(
 
     Files are written and fsynced in a sibling temp directory, then renamed into place,
     so ``path`` never holds a partially written bundle. An existing bundle at ``path`` is
-    moved aside only after the new one is complete, and restored if the swap fails.
+    moved aside only after the new one is complete, and restored if the swap fails. A file
+    or symlink at ``path`` is replaced (never a symlink's target); a non-empty directory
+    that is not a bundle raises ``FileExistsError``.
     """
-    target = Path(path)
+    target = Path(os.path.abspath(path))  # absolute, so "." still has a name and a parent
+    if target.is_dir() and not target.is_symlink() and not _replaceable_dir(target):
+        raise FileExistsError(
+            f"{target} is a non-empty directory that is not a skiln bundle; refusing to "
+            "replace it. Choose a new or empty directory."
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex[:12]
     tmp = target.parent / f".{target.name}.tmp-{token}"
@@ -71,28 +79,41 @@ def write_bundle(
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-        if target.exists():
+        if os.path.lexists(target):  # lexists: a broken symlink is replaced too
             os.replace(target, old)
         os.replace(tmp, target)
     except BaseException:
-        if old.exists() and not target.exists():
+        if os.path.lexists(old) and not os.path.lexists(target):
             os.replace(old, target)
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    shutil.rmtree(old, ignore_errors=True)
+    if old.is_dir() and not old.is_symlink():
+        shutil.rmtree(old, ignore_errors=True)
+    else:  # a replaced file or symlink (never the symlink's target)
+        old.unlink(missing_ok=True)
     return written
+
+
+def _replaceable_dir(path: Path) -> bool:
+    """An existing directory may be replaced only if it is empty or already a bundle."""
+    return os.path.lexists(path / MANIFEST_FILE) or not any(path.iterdir())
 
 
 def read_bundle(
     path: str | os.PathLike[str],
 ) -> tuple[bytes, BundleManifest, dict[str, Any] | None]:
-    """Read and verify a bundle: schema version, then size + SHA-256 of every artifact."""
+    """Read and verify a bundle: schema version, then size + SHA-256 of every artifact.
+
+    Bundle files must be regular files directly inside ``path``; symlinks are rejected so a
+    bundle cannot make the loader read files outside it.
+    """
     root = Path(path)
-    manifest_path = root / MANIFEST_FILE
-    if not manifest_path.is_file():
+    raw_manifest = _read_bundle_file(root, MANIFEST_FILE)
+    if raw_manifest is None:
         raise BundleIntegrityError(f"{root} is not a skiln bundle: missing {MANIFEST_FILE}")
+    manifest_path = root / MANIFEST_FILE
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw = json.loads(raw_manifest.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise BundleIntegrityError(f"{manifest_path} is not valid JSON: {exc}") from exc
     try:
@@ -103,9 +124,9 @@ def read_bundle(
     contents: dict[str, bytes] = {}
     for key, entry in manifest.artifacts.items():
         file = root / entry.path
-        if not file.is_file():
+        data = _read_bundle_file(root, entry.path)
+        if data is None:
             raise BundleIntegrityError(f"{root}: artifact {key!r} is missing ({entry.path})")
-        data = file.read_bytes()
         if len(data) != entry.size_bytes:
             raise BundleIntegrityError(
                 f"{file}: size {len(data)} B does not match manifest {entry.size_bytes} B "
@@ -118,5 +139,50 @@ def read_bundle(
                 "(corrupted or tampered with)"
             )
         contents[key] = data
-    parity = json.loads(contents["parity_report"]) if "parity_report" in contents else None
+
+    parity = None
+    if "parity_report" in contents:
+        parity_path = root / manifest.artifacts["parity_report"].path
+        try:
+            parity = json.loads(contents["parity_report"].decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BundleIntegrityError(f"{parity_path} is not valid JSON: {exc}") from exc
+        if not isinstance(parity, dict):
+            raise BundleIntegrityError(
+                f"{parity_path} must hold a JSON object, got {type(parity).__name__}"
+            )
     return contents["model"], manifest, parity
+
+
+# O_NOFOLLOW makes the open itself refuse a symlink, closing the gap between the checks
+# below and the read; O_NONBLOCK stops a FIFO planted in the bundle from hanging the open.
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
+def _read_bundle_file(root: Path, name: str) -> bytes | None:
+    """Bytes of the regular file ``root/name``, or None if it does not exist.
+
+    ``name`` is a plain file name (the manifest forbids separators), so the only path
+    component that can escape ``root`` is the file itself.
+    """
+    file = root / name
+    if file.is_symlink():
+        raise BundleIntegrityError(f"{file} is a symlink; bundle files must be regular files")
+    if os.path.lexists(file) and not file.resolve().is_relative_to(root.resolve()):
+        raise BundleIntegrityError(f"{file} resolves outside the bundle directory {root}")
+    try:
+        fd = os.open(file, _OPEN_FLAGS)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:  # ELOOP: swapped for a symlink after the checks above
+        raise BundleIntegrityError(f"{file} cannot be opened as a regular file: {exc}") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise BundleIntegrityError(f"{file} is not a regular file")
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
