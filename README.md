@@ -84,15 +84,17 @@ Warm medians per call on an Intel i9-14900HX (32 threads), Python 3.12, ONNX Run
 
 | Target | Pipelines | Max prediction error | Median ORT latency, `N = 1` | Speedup vs source, `N = 1` | Speedup, `N = 256` | Median bundle |
 | --- | ---: | --- | ---: | --- | --- | ---: |
-| `onnx-strict` | 18 | 2.9e-6 abs (XGBoost float32 output), probabilities 9.5e-8 | 0.13 ms | **23x** median (3.8x-287x) | **7.3x** median (1.1x-193x) | 42 kB |
-| `onnx-boundary` | 2 | 0 | 0.27 ms | 8.5x median (5.2x-11.8x) | 1.5x median (0.4x-2.6x) | 26 kB |
-| `split-auto` | 5 | 4.7e-10 | 0.75 ms | 2.7x median (1.0x-4.2x) | 2.3x median (0.6x-2.8x) | 29 kB |
+| `onnx-strict` | 18 | 2.9e-6 abs (XGBoost float32 output), probabilities 9.5e-8 | 0.12 ms | **23x** median (3.4x-309x) | **6.1x** median (0.7x-210x) | 42 kB |
+| `onnx-boundary` | 2 | 0 | 0.17 ms | 12.8x median (8.8x-16.7x) | 1.9x median (0.5x-3.2x) | 26 kB |
+| `split-auto` | 5 | 4.7e-10 | 0.75 ms | 2.4x median (1.1x-4.8x) | 1.7x median (0.6x-2.8x) | 29 kB |
 
 The tiers are not free: the `onnx-boundary` string codec is plain Python, so the ingress
-pipeline is 0.4x the source at `N = 256` (5.2x at `N = 1`), and a `split-auto` bundle is
-only as fast as its Python prefix (0.6x with a `GapEncoder` prefix in batch). The full
-per-pipeline table (parity, exact columns, node counts, sizes, serving isolation) is in
-[`docs/scorecard.md`](docs/scorecard.md). Reproduce it with:
+pipeline is 0.5x the source at `N = 256` (8.8x at `N = 1`), and a `split-auto` bundle is
+only as fast as its Python prefix (0.6x with a `GapEncoder` prefix in batch). Batch
+timings also move between runs: `telco_churn` is 0.7x the source at `N = 256` in this run
+and was 7.8x in the previous one. The full per-pipeline table (parity, exact columns,
+node counts, sizes, serving isolation) is in [`docs/scorecard.md`](docs/scorecard.md).
+Reproduce it with:
 
 ```console
 uv run python benchmarks/ood_scorecard.py --output docs/scorecard.md

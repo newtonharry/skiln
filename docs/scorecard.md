@@ -11,15 +11,15 @@ uv run python benchmarks/ood_scorecard.py --output docs/scorecard.md
 ## Summary
 
 - **25/25** pipelines pass: fail-closed walls, preprocessing and prediction parity (atol = rtol = 1e-5), and skiln's adversarial verification.
-- Worst prediction error across all pipelines: max abs 2.9e-06.
-- Median speedup of the warm ONNX Runtime bundle over the source pipeline: **19.5x** at `N = 1`, **5.8x** at `N = 256`.
+- Worst prediction or probability error across all pipelines: max abs 2.9e-06.
+- Median speedup of the warm ONNX Runtime bundle over the source pipeline: **18.8x** at `N = 1`, **4.1x** at `N = 256`.
 - Fresh `python -I` serving processes for `onnx-strict` and `onnx-boundary` bundles import none of: lightgbm, onnx, pandas, polars, pyarrow, scipy, sklearn, skrub, spox, treelite, xgboost.
 
 ## Environment
 
 | | |
 | --- | --- |
-| Generated | 2026-11-28T07:56:52Z at commit `5be948d` |
+| Generated | 2026-11-28T08:24:59Z at commit `100418a` |
 | Python | 3.12.3 on Linux 6.8.0-149-generic (x86_64) |
 | CPU | Intel(R) Core(TM) i9-14900HX (32 logical cores) |
 | Packages | skiln 0.0.1, onnxruntime 1.32.0, onnx 1.23.2, numpy 2.5.5, scikit-learn 1.9.1, polars 1.44.2, pandas 3.1.1, xgboost 3.4.1, lightgbm 4.7.0, skrub 0.12.0 |
@@ -63,31 +63,31 @@ Warm median milliseconds per call: the source pipeline vs `skiln.load`-style `Po
 
 | Pool | Pipeline | model.onnx | Bundle | Nodes | N=1 source | N=1 ORT | N=1 speedup | N=256 source | N=256 ORT | N=256 speedup | Isolation |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 1 | `titanic` | 4,581 | 9,542 | 38 | 2.48 | 0.127 | 19.5x | 2.56 | 0.412 | 6.2x | 0 forbidden imports |
-| 1 | `bike_sharing` | 87,969 | 91,436 | 61 | 5.63 | 0.241 | 23.4x | 5.79 | 0.332 | 17.4x | 0 forbidden imports |
-| 1 | `california_housing` | 535,104 | 538,745 | 86 | 4.23 | 0.133 | 31.8x | 4.88 | 0.249 | 19.6x | 0 forbidden imports |
-| 2 | `nyc_taxi_xgboost` | 54,438 | 58,532 | 266 | 15.07 | 0.217 | 69.5x | 17.91 | 0.327 | 54.9x | 0 forbidden imports |
-| 2 | `nyc_taxi_lightgbm` | 39,179 | 43,086 | 263 | 1.08 | 0.124 | 8.7x | 1.53 | 0.272 | 5.6x | 0 forbidden imports |
-| 2 | `ames_ridge` | 7,310 | 11,133 | 80 | 1.62 | 0.070 | 23.2x | 2.03 | 0.301 | 6.8x | 0 forbidden imports |
-| 2 | `ames_xgboost` | 25,975 | 29,916 | 82 | 13.02 | 0.090 | 145.0x | 18.99 | 0.393 | 48.3x | 0 forbidden imports |
-| 2 | `telco_churn` | 91,475 | 96,571 | 841 | 13.02 | 0.554 | 23.5x | 18.01 | 2.32 | 7.8x | 0 forbidden imports |
-| 2 | `spaceship_titanic` | 38,240 | 43,374 | 208 | 2.76 | 0.174 | 15.9x | 3.30 | 0.737 | 4.5x | 0 forbidden imports |
-| 3 | `delivery_join_classifier` | 31,298 | 36,288 | 147 | 1.80 | 0.092 | 19.7x | 2.12 | 0.364 | 5.8x | 0 forbidden imports |
-| 3 | `delivery_join_regressor` | 30,972 | 34,526 | 143 | 1.68 | 0.090 | 18.7x | 2.24 | 0.366 | 6.1x | 0 forbidden imports |
-| 3 | `skrub_table_vectorizer` | 63,453 | 67,193 | 198 | 13.39 | 0.183 | 73.0x | 14.36 | 0.744 | 19.3x | 0 forbidden imports |
-| 3 | `shop_logreg` | 35,895 | 40,837 | 395 | 1.81 | 0.181 | 10.0x | 2.17 | 0.840 | 2.6x | 0 forbidden imports |
-| 3 | `pandas_xgb_multiclass` | 10,700 | 15,497 | 18 | 3.43 | 0.126 | 27.2x | 24.00 | 0.513 | 46.8x | 0 forbidden imports |
-| 3 | `visits_lgbm_poisson` | 107,036 | 110,614 | 763 | 1.37 | 0.358 | 3.8x | 1.81 | 1.59 | 1.1x | 0 forbidden imports |
-| 3 | `numpy_xgb_gamma` | 49,476 | 52,887 | 8 | 12.51 | 0.044 | 286.7x | 18.00 | 0.093 | 193.2x | 0 forbidden imports |
-| 3 | `credit_lgbm_binary` | 27,560 | 32,599 | 75 | 1.82 | 0.062 | 29.4x | 2.22 | 0.215 | 10.4x | 0 forbidden imports |
-| 3 | `polars_lambda` | 11,243 | 14,666 | 15 | 0.618 | 0.030 | 20.9x | 0.693 | 0.239 | 2.9x | 0 forbidden imports |
-| 4 | `udf_gbdt` | 21,622 | 28,616 | 8 | 1.74 | 0.418 | 4.2x | 2.09 | 0.744 | 2.8x | n/a (Python prefix) |
-| 4 | `batch_aggregate` | 932 | 6,378 | 9 | 0.538 | 0.203 | 2.7x | 0.598 | 0.261 | 2.3x | n/a (Python prefix) |
-| 4 | `raw_pandas` | 9,990 | 17,047 | 13 | 2.41 | 0.747 | 3.2x | 2.37 | 0.914 | 2.6x | n/a (Python prefix) |
-| 4 | `skrub_GapEncoder` | 22,833 | 172,831 | 12 | 42.48 | 40.76 | 1.0x | 51.57 | 83.94 | 0.6x | n/a (Python prefix) |
-| 4 | `skrub_MinHashEncoder` | 18,416 | 60,807 | 14 | 9.95 | 8.17 | 1.2x | 10.47 | 11.87 | 0.9x | n/a (Python prefix) |
-| 4 | `ingress_boundary` | 26,915 | 35,430 | 105 | 2.11 | 0.402 | 5.2x | 2.46 | 6.42 | 0.4x | 0 forbidden imports |
-| 4 | `null_vs_empty` | 9,944 | 16,028 | 54 | 1.53 | 0.129 | 11.8x | 1.33 | 0.510 | 2.6x | 0 forbidden imports |
+| 1 | `titanic` | 4,581 | 9,542 | 38 | 2.45 | 0.130 | 18.8x | 2.53 | 0.414 | 6.1x | 0 forbidden imports |
+| 1 | `bike_sharing` | 87,969 | 91,436 | 61 | 4.29 | 0.242 | 17.8x | 4.23 | 0.575 | 7.3x | 0 forbidden imports |
+| 1 | `california_housing` | 535,104 | 538,745 | 86 | 4.19 | 0.137 | 30.7x | 4.83 | 0.250 | 19.3x | 0 forbidden imports |
+| 2 | `nyc_taxi_xgboost` | 54,438 | 58,532 | 266 | 8.62 | 0.214 | 40.3x | 1.31 | 0.318 | 4.1x | 0 forbidden imports |
+| 2 | `nyc_taxi_lightgbm` | 39,179 | 43,086 | 263 | 1.09 | 0.117 | 9.4x | 1.28 | 0.249 | 5.1x | 0 forbidden imports |
+| 2 | `ames_ridge` | 7,310 | 11,133 | 80 | 1.71 | 0.069 | 24.7x | 1.95 | 0.258 | 7.6x | 0 forbidden imports |
+| 2 | `ames_xgboost` | 25,975 | 29,916 | 82 | 14.00 | 0.091 | 154.1x | 18.48 | 0.392 | 47.1x | 0 forbidden imports |
+| 2 | `telco_churn` | 91,475 | 96,571 | 841 | 14.49 | 0.345 | 42.0x | 1.81 | 2.61 | 0.7x | 0 forbidden imports |
+| 2 | `spaceship_titanic` | 38,240 | 43,374 | 208 | 2.45 | 0.097 | 25.2x | 2.76 | 0.762 | 3.6x | 0 forbidden imports |
+| 3 | `delivery_join_classifier` | 31,298 | 36,288 | 147 | 1.71 | 0.084 | 20.5x | 1.77 | 0.300 | 5.9x | 0 forbidden imports |
+| 3 | `delivery_join_regressor` | 30,972 | 34,526 | 143 | 1.66 | 0.081 | 20.5x | 2.02 | 0.333 | 6.1x | 0 forbidden imports |
+| 3 | `skrub_table_vectorizer` | 63,453 | 67,193 | 198 | 13.42 | 0.187 | 71.8x | 14.30 | 0.749 | 19.1x | 0 forbidden imports |
+| 3 | `shop_logreg` | 35,895 | 40,837 | 395 | 1.94 | 0.181 | 10.7x | 1.92 | 0.780 | 2.5x | 0 forbidden imports |
+| 3 | `pandas_xgb_multiclass` | 10,700 | 15,497 | 18 | 3.84 | 0.218 | 17.6x | 4.12 | 0.314 | 13.1x | 0 forbidden imports |
+| 3 | `visits_lgbm_poisson` | 107,036 | 110,614 | 763 | 1.21 | 0.354 | 3.4x | 1.67 | 1.58 | 1.1x | 0 forbidden imports |
+| 3 | `numpy_xgb_gamma` | 49,476 | 52,887 | 8 | 13.78 | 0.045 | 308.8x | 18.00 | 0.086 | 209.5x | 0 forbidden imports |
+| 3 | `credit_lgbm_binary` | 27,560 | 32,599 | 75 | 1.96 | 0.063 | 31.3x | 2.29 | 0.208 | 11.0x | 0 forbidden imports |
+| 3 | `polars_lambda` | 11,243 | 14,666 | 15 | 0.628 | 0.031 | 20.6x | 0.687 | 0.237 | 2.9x | 0 forbidden imports |
+| 4 | `udf_gbdt` | 21,622 | 28,616 | 8 | 1.91 | 0.400 | 4.8x | 2.14 | 0.751 | 2.8x | n/a (Python prefix) |
+| 4 | `batch_aggregate` | 932 | 6,378 | 9 | 0.584 | 0.247 | 2.4x | 0.661 | 0.294 | 2.3x | n/a (Python prefix) |
+| 4 | `raw_pandas` | 9,990 | 17,047 | 13 | 2.40 | 0.748 | 3.2x | 1.82 | 1.05 | 1.7x | n/a (Python prefix) |
+| 4 | `skrub_GapEncoder` | 22,833 | 172,831 | 12 | 43.03 | 39.70 | 1.1x | 50.55 | 82.09 | 0.6x | n/a (Python prefix) |
+| 4 | `skrub_MinHashEncoder` | 18,416 | 60,807 | 14 | 10.58 | 7.87 | 1.3x | 11.13 | 12.57 | 0.9x | n/a (Python prefix) |
+| 4 | `ingress_boundary` | 26,915 | 35,430 | 105 | 2.39 | 0.271 | 8.8x | 2.43 | 4.80 | 0.5x | 0 forbidden imports |
+| 4 | `null_vs_empty` | 9,944 | 16,028 | 54 | 1.30 | 0.078 | 16.7x | 1.65 | 0.522 | 3.2x | 0 forbidden imports |
 
 ## Pipelines
 
