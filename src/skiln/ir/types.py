@@ -1,0 +1,115 @@
+"""Core value types shared by the compiler and the serving runtime.
+
+Pure standard library: the serving runtime imports this module, so it must never import
+numpy, onnx, scikit-learn or polars.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Literal
+
+TargetTier = Literal["onnx-strict", "onnx-boundary", "split-auto"]
+Precision = Literal["float64", "float32"]
+TARGET_TIERS: tuple[TargetTier, ...] = ("onnx-strict", "onnx-boundary", "split-auto")
+PRECISIONS: tuple[Precision, ...] = ("float64", "float32")
+
+Dim = int | str | None
+"""One tensor dimension: a fixed size, a symbolic name (e.g. ``"N"``), or unknown."""
+
+
+class DType(StrEnum):
+    FLOAT64 = "float64"
+    FLOAT32 = "float32"
+    INT64 = "int64"
+    INT32 = "int32"
+    BOOL = "bool"
+    STRING = "string"
+
+
+def _check_shape(shape: tuple[Dim, ...]) -> None:
+    for dim in shape:
+        if isinstance(dim, bool) or not (dim is None or isinstance(dim, int | str)):
+            raise TypeError(f"shape dims must be int, str or None, got {dim!r}")
+        if isinstance(dim, int) and dim < 0:
+            raise ValueError(f"shape dims must be >= 0, got {dim}")
+        if isinstance(dim, str) and not dim:
+            raise ValueError("symbolic shape dims must be non-empty strings")
+
+
+@dataclass(frozen=True)
+class TensorType:
+    dtype: DType
+    shape: tuple[Dim, ...]
+
+    def __post_init__(self) -> None:
+        _check_shape(self.shape)
+
+
+@dataclass(frozen=True)
+class ColumnSchema:
+    name: str
+    dtype: DType
+    nullable: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("column name must be non-empty")
+
+
+@dataclass(frozen=True)
+class InputSchema:
+    """What a compiled model accepts.
+
+    ``kind="dataframe"``: one graph input per column, named exactly as the column, shape
+    ``[N]``. ``kind="ndarray"``: a single 2-D graph input of shape ``[N, len(columns)]``;
+    all columns then share one dtype.
+    """
+
+    columns: tuple[ColumnSchema, ...]
+    kind: Literal["dataframe", "ndarray"]
+
+    def __post_init__(self) -> None:
+        if not self.columns:
+            raise ValueError("input schema needs at least one column")
+        names = [c.name for c in self.columns]
+        duplicates = sorted({n for n in names if names.count(n) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate input column names: {duplicates}")
+        if self.kind not in ("dataframe", "ndarray"):
+            raise ValueError(f"kind must be 'dataframe' or 'ndarray', got {self.kind!r}")
+        if self.kind == "ndarray" and len({c.dtype for c in self.columns}) > 1:
+            raise ValueError("ndarray input schema requires every column to share one dtype")
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(c.name for c in self.columns)
+
+
+@dataclass(frozen=True)
+class OutputSchema:
+    """The primary output: ``names`` are its column names, ``dtype``/``shape`` its tensor."""
+
+    names: tuple[str, ...]
+    dtype: DType
+    shape: tuple[Dim, ...]
+
+    def __post_init__(self) -> None:
+        if not self.names:
+            raise ValueError("output schema needs at least one name")
+        _check_shape(self.shape)
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """Where in the source pipeline a graph fragment or diagnostic came from."""
+
+    step_path: tuple[str, ...]
+    estimator_type: str
+    expr_desc: str | None = None
+
+    def format(self) -> str:
+        where = " > ".join(self.step_path) or "<root>"
+        text = f"{where} ({self.estimator_type})"
+        return f"{text}: {self.expr_desc}" if self.expr_desc else text

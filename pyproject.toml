@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "skiln"
+version = "0.0.1"
+description = "Compile fitted scikit-learn + polars pipelines to verified, standard ONNX Runtime artifacts."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
+authors = [{ name = "skiln contributors" }]
+keywords = ["onnx", "onnxruntime", "scikit-learn", "polars", "mlops", "model-serving"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26",
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    "scikit-learn>=1.5",
+]
+
+[project.optional-dependencies]
+polars = ["polars>=1.30,<2.0"]
+xgb = ["xgboost>=2.1"]
+lgbm = ["lightgbm>=4.5"]
+skrub = ["skrub>=0.5"]
+all = ["skiln[polars,xgb,lgbm,skrub]"]
+
+[project.scripts]
+skiln = "skiln.cli:main"
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23",
+    "mypy>=1.13",
+    "pandas>=2.2",
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "spox>=0.12",
+    "treelite>=4.3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skiln"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+packages = ["skiln"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "onnxruntime.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "ood: out-of-distribution adversarial parity checks (default suite)",
+    "ood_extended: slow, extended out-of-distribution parity sweeps",
+]

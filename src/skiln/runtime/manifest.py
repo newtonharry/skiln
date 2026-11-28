@@ -1,0 +1,377 @@
+"""Bundle manifest: the versioned, hash-pinned description of a saved skiln bundle.
+
+Serving-runtime module: standard library and ``skiln.ir.types`` only.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from skiln._version import __version__
+from skiln.ir.types import (
+    PRECISIONS,
+    TARGET_TIERS,
+    ColumnSchema,
+    Dim,
+    DType,
+    InputSchema,
+    OutputSchema,
+    Precision,
+    TargetTier,
+)
+
+__all__ = [
+    "DEFAULT_OPSETS",
+    "MANIFEST_JSON_SCHEMA_V1",
+    "SCHEMA_VERSION",
+    "ArtifactEntry",
+    "BundleManifest",
+    "ManifestError",
+    "Precision",
+    "TargetTier",
+    "Task",
+]
+
+SCHEMA_VERSION = "1.0"
+DEFAULT_OPSETS: dict[str, int] = {"ai.onnx": 21, "ai.onnx.ml": 5}
+Task = Literal["regression", "classification", "transform"]
+TASKS: tuple[Task, ...] = ("regression", "classification", "transform")
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ARTIFACT_PATH = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+_DTYPES = tuple(d.value for d in DType)
+
+
+class ManifestError(ValueError):
+    """A manifest dict/JSON does not match schema version 1.0."""
+
+
+@dataclass(frozen=True)
+class ArtifactEntry:
+    path: str
+    sha256: str
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        if not _ARTIFACT_PATH.match(self.path):
+            raise ManifestError(f"artifact path must be a plain file name, got {self.path!r}")
+        if not _SHA256.match(self.sha256):
+            raise ManifestError(f"artifact sha256 must be 64 lowercase hex chars: {self.sha256!r}")
+        if isinstance(self.size_bytes, bool) or not isinstance(self.size_bytes, int):
+            raise ManifestError(f"artifact size_bytes must be an int, got {self.size_bytes!r}")
+        if self.size_bytes < 0:
+            raise ManifestError(f"artifact size_bytes must be >= 0, got {self.size_bytes}")
+
+
+@dataclass(frozen=True)
+class BundleManifest:
+    input_schema: InputSchema
+    output_schema: OutputSchema
+    task: Task
+    target: TargetTier = "onnx-strict"
+    precision: Precision = "float64"
+    opsets: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_OPSETS))
+    artifacts: dict[str, ArtifactEntry] = field(default_factory=dict)
+    """Filled in by ``PortableModel.save``; a saved manifest always has ``"model"``."""
+    classes: tuple[int | str, ...] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    skiln_version: str = __version__
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _check_version(self.schema_version)
+        if not self.skiln_version:
+            raise ManifestError("skiln_version must be non-empty")
+        _one_of("target", self.target, TARGET_TIERS)
+        _one_of("precision", self.precision, PRECISIONS)
+        _one_of("task", self.task, TASKS)
+        if "ai.onnx" not in self.opsets:
+            raise ManifestError("opsets must include 'ai.onnx'")
+        for domain, version in self.opsets.items():
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise ManifestError(f"opset version for {domain!r} must be an int >= 1")
+        if self.task == "classification":
+            if not self.classes:
+                raise ManifestError("classification manifests need non-empty classes")
+        elif self.classes is not None:
+            raise ManifestError(f"classes must be None for task {self.task!r}")
+
+    # ------------------------------------------------------------------ serialization
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "skiln_version": self.skiln_version,
+            "target": self.target,
+            "precision": self.precision,
+            "task": self.task,
+            "opsets": dict(self.opsets),
+            "input_schema": {
+                "kind": self.input_schema.kind,
+                "columns": [
+                    {"name": c.name, "dtype": c.dtype.value, "nullable": c.nullable}
+                    for c in self.input_schema.columns
+                ],
+            },
+            "output_schema": {
+                "names": list(self.output_schema.names),
+                "dtype": self.output_schema.dtype.value,
+                "shape": list(self.output_schema.shape),
+            },
+            "artifacts": {
+                key: {"path": a.path, "sha256": a.sha256, "size_bytes": a.size_bytes}
+                for key, a in self.artifacts.items()
+            },
+            "classes": None if self.classes is None else list(self.classes),
+            "metadata": self.metadata,
+        }
+
+    def to_json(self) -> str:
+        """Canonical JSON: sorted keys, 2-space indent, UTF-8, trailing newline."""
+        text = json.dumps(self.to_dict(), sort_keys=True, indent=2, ensure_ascii=False)
+        return text + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> BundleManifest:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ManifestError(f"manifest is not valid JSON: {exc}") from exc
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> BundleManifest:
+        """Strictly parse a manifest dict; mirrors ``MANIFEST_JSON_SCHEMA_V1``."""
+        try:
+            return cls._parse(data)
+        except ManifestError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise ManifestError(str(exc)) from exc
+
+    @classmethod
+    def _parse(cls, data: Any) -> BundleManifest:
+        if isinstance(data, dict):  # version first: a future schema fails on version, not fields
+            _check_version(data.get("schema_version"))
+        d = _obj("manifest", data, _TOP_REQUIRED)
+        inp = _obj("input_schema", d["input_schema"], ("kind", "columns"))
+        columns = []
+        for i, raw in enumerate(_list("input_schema.columns", inp["columns"])):
+            col = _obj(f"input_schema.columns[{i}]", raw, ("name", "dtype", "nullable"))
+            columns.append(
+                ColumnSchema(
+                    name=_str(f"input_schema.columns[{i}].name", col["name"]),
+                    dtype=_dtype(f"input_schema.columns[{i}].dtype", col["dtype"]),
+                    nullable=_bool(f"input_schema.columns[{i}].nullable", col["nullable"]),
+                )
+            )
+        out = _obj("output_schema", d["output_schema"], ("names", "dtype", "shape"))
+        artifacts = {}
+        for key, raw in _obj("artifacts", d["artifacts"], ("model",), strict=False).items():
+            art = _obj(f"artifacts.{key}", raw, ("path", "sha256", "size_bytes"))
+            artifacts[key] = ArtifactEntry(
+                path=_str(f"artifacts.{key}.path", art["path"]),
+                sha256=_str(f"artifacts.{key}.sha256", art["sha256"]),
+                size_bytes=art["size_bytes"],
+            )
+        classes = d["classes"]
+        if classes is not None:
+            classes = tuple(_list("classes", classes))
+            for c in classes:
+                if isinstance(c, bool) or not isinstance(c, int | str):
+                    raise ManifestError(f"classes entries must be int or str, got {c!r}")
+        return cls(
+            schema_version=d["schema_version"],
+            skiln_version=_str("skiln_version", d["skiln_version"]),
+            target=d["target"],
+            precision=d["precision"],
+            task=d["task"],
+            opsets=dict(_obj("opsets", d["opsets"], strict=False)),
+            input_schema=InputSchema(
+                columns=tuple(columns),
+                kind=_str("input_schema.kind", inp["kind"]),  # type: ignore[arg-type]
+            ),
+            output_schema=OutputSchema(
+                names=tuple(
+                    _str("output_schema.names[]", n)
+                    for n in _list("output_schema.names", out["names"])
+                ),
+                dtype=_dtype("output_schema.dtype", out["dtype"]),
+                shape=_shape("output_schema.shape", out["shape"]),
+            ),
+            artifacts=artifacts,
+            classes=classes,
+            metadata=dict(_obj("metadata", d["metadata"], strict=False)),
+        )
+
+
+_TOP_REQUIRED = (
+    "schema_version",
+    "skiln_version",
+    "target",
+    "precision",
+    "task",
+    "opsets",
+    "input_schema",
+    "output_schema",
+    "artifacts",
+    "classes",
+    "metadata",
+)
+
+
+def _check_version(version: object) -> None:
+    if version != SCHEMA_VERSION:
+        raise ManifestError(
+            f"unsupported manifest schema_version {version!r}; this skiln reads "
+            f"{SCHEMA_VERSION!r}. Re-export the bundle or upgrade skiln."
+        )
+
+
+def _one_of(name: str, value: object, allowed: tuple[str, ...]) -> None:
+    if value not in allowed:
+        raise ManifestError(f"{name} must be one of {list(allowed)}, got {value!r}")
+
+
+def _obj(
+    where: str, value: Any, fields: tuple[str, ...] = (), *, strict: bool = True
+) -> dict[str, Any]:
+    """Require an object with ``fields``; with ``strict`` no other keys are allowed."""
+    if not isinstance(value, dict):
+        raise ManifestError(f"{where} must be an object, got {type(value).__name__}")
+    missing = [k for k in fields if k not in value]
+    if missing:
+        raise ManifestError(f"{where} is missing required field(s): {missing}")
+    extra = sorted(set(value) - set(fields))
+    if strict and extra:
+        raise ManifestError(f"{where} has unknown field(s): {extra}")
+    return value
+
+
+def _list(where: str, value: Any) -> list[Any]:
+    if not isinstance(value, list):
+        raise ManifestError(f"{where} must be an array, got {type(value).__name__}")
+    return value
+
+
+def _str(where: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise ManifestError(f"{where} must be a string, got {value!r}")
+    return value
+
+
+def _bool(where: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ManifestError(f"{where} must be a boolean, got {value!r}")
+    return value
+
+
+def _dtype(where: str, value: Any) -> DType:
+    if value not in _DTYPES:
+        raise ManifestError(f"{where} must be one of {list(_DTYPES)}, got {value!r}")
+    return DType(value)
+
+
+def _shape(where: str, value: Any) -> tuple[Dim, ...]:
+    dims: list[Dim] = []
+    for dim in _list(where, value):
+        if isinstance(dim, bool) or not (dim is None or isinstance(dim, int | str)):
+            raise ManifestError(f"{where} dims must be int, str or null, got {dim!r}")
+        dims.append(dim)
+    return tuple(dims)
+
+
+# --------------------------------------------------------------------------- JSON Schema
+
+_DIM = {
+    "oneOf": [
+        {"type": "integer", "minimum": 0},
+        {"type": "string", "minLength": 1},
+        {"type": "null"},
+    ]
+}
+_ARTIFACT = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["path", "sha256", "size_bytes"],
+    "properties": {
+        "path": {"type": "string", "pattern": _ARTIFACT_PATH.pattern},
+        "sha256": {"type": "string", "pattern": _SHA256.pattern},
+        "size_bytes": {"type": "integer", "minimum": 0},
+    },
+}
+
+MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/skiln/skiln/schemas/manifest-1.0.json",
+    "title": "skiln bundle manifest",
+    "type": "object",
+    "additionalProperties": False,
+    "required": list(_TOP_REQUIRED),
+    "properties": {
+        "schema_version": {"const": SCHEMA_VERSION},
+        "skiln_version": {"type": "string", "minLength": 1},
+        "target": {"enum": list(TARGET_TIERS)},
+        "precision": {"enum": list(PRECISIONS)},
+        "task": {"enum": list(TASKS)},
+        "opsets": {
+            "type": "object",
+            "required": ["ai.onnx"],
+            "additionalProperties": {"type": "integer", "minimum": 1},
+        },
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["kind", "columns"],
+            "properties": {
+                "kind": {"enum": ["dataframe", "ndarray"]},
+                "columns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["name", "dtype", "nullable"],
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1},
+                            "dtype": {"enum": list(_DTYPES)},
+                            "nullable": {"type": "boolean"},
+                        },
+                    },
+                },
+            },
+        },
+        "output_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["names", "dtype", "shape"],
+            "properties": {
+                "names": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "dtype": {"enum": list(_DTYPES)},
+                "shape": {"type": "array", "items": _DIM},
+            },
+        },
+        "artifacts": {
+            "type": "object",
+            "required": ["model"],
+            "additionalProperties": _ARTIFACT,
+        },
+        "classes": {
+            "oneOf": [
+                {"type": "null"},
+                {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                },
+            ]
+        },
+        "metadata": {"type": "object"},
+    },
+    "if": {"properties": {"task": {"const": "classification"}}},
+    "then": {"properties": {"classes": {"type": "array"}}},
+    "else": {"properties": {"classes": {"type": "null"}}},
+}
