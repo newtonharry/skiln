@@ -220,3 +220,38 @@ def test_nan_in_manifest_metadata_fails_before_touching_disk(
     with pytest.raises(ValueError, match="JSON compliant"):
         regression_model.save(tmp_path / "b")
     assert _entries(tmp_path) == set()
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+@pytest.mark.parametrize("failing", ["fdopen", "fstat"])
+def test_bundle_file_descriptor_is_closed_when_reading_fails(
+    regression_model: PortableModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    bundle = regression_model.save(tmp_path / "b")
+    real = getattr(os, failing)
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise OSError(f"{failing} failed")
+
+    before = _open_fds()
+    monkeypatch.setattr(os, failing, boom)
+    with pytest.raises(OSError, match=f"{failing} failed"):
+        skiln.load(bundle)
+    monkeypatch.setattr(os, failing, real)
+    assert _open_fds() == before
+
+
+def test_failed_serialization_creates_no_directories(
+    regression_model: PortableModel, tmp_path: Path
+) -> None:
+    regression_model.parity_report = {"bad": float("inf")}  # not strict JSON
+    with pytest.raises(ValueError):
+        regression_model.save(tmp_path / "new" / "nested" / "bundle")
+    assert list(tmp_path.iterdir()) == []

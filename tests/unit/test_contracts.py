@@ -122,8 +122,19 @@ def test_diagnostic_codes_are_unique() -> None:
     assert len(codes) == len(set(codes))
 
 
-def test_export_and_check_are_milestone_1_stubs() -> None:
-    with pytest.raises(NotImplementedError, match="Milestone 1"):
-        skiln.export(object(), None)
-    with pytest.raises(NotImplementedError, match="Milestone 1"):
-        skiln.check(object(), None, target="onnx-boundary")
+def test_export_and_check_validate_their_arguments() -> None:
+    import numpy as np
+    from sklearn.linear_model import LinearRegression
+
+    X = np.arange(6.0).reshape(3, 2)
+    fitted = LinearRegression().fit(X, [0.0, 1.0, 2.0])
+    with pytest.raises(ValueError, match="target must be one of"):
+        skiln.export(fitted, X, target="tflite")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="precision must be one of"):
+        skiln.check(fitted, X, precision="float16")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="verify must be one of"):
+        skiln.check(fitted, X, verify="maybe")  # type: ignore[arg-type]
+    report = skiln.check(fitted, X, target="onnx-boundary", verify="none")
+    assert report.ok and report.target == "onnx-boundary"
+    unsupported = skiln.check(object(), X)
+    assert [d.code for d in unsupported.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]

@@ -9,16 +9,17 @@ export is checked for parity against the source pipeline, and anything that cann
 compiled faithfully is reported with the pipeline step it came from and a fix hint.
 The resulting bundle is served with nothing but `onnxruntime` and `numpy`.
 
-> **Status: pre-alpha (Milestone 0).** The bundle format, manifest schema, contract
-> types, `skiln.load` and `skiln inspect` work today. `export` and `check` raise
-> `NotImplementedError` until Milestone 1.
+> **Status: pre-alpha (Milestone 1).** `skiln.check` and `skiln.export` compile the
+> scikit-learn steps listed below and verify parity on the sample (plus a single-row
+> run). The adversarial fuzzer and the polars frontend come in later milestones; the
+> `skiln check`/`export`/`verify` CLI commands are not wired up yet.
 
 ## API preview
 
 ```python
 import skiln
 
-# Training side (Milestone 1)
+# Training side
 report = skiln.check(pipeline, X_sample, target="onnx-strict")
 print(report.format())  # errors and warnings, each with its step and a fix hint
 
@@ -65,6 +66,36 @@ version. Inputs are checked against the manifest's input schema before inference
 mismatched column lengths, strings in numeric columns, nulls in non-nullable columns
 and out-of-range integers raise `skiln.InputValidationError` instead of being coerced. The
 manifest JSON Schema is `skiln.runtime.MANIFEST_JSON_SCHEMA_V1`.
+
+## Supported scikit-learn steps
+
+| Kind | Steps |
+| --- | --- |
+| Containers | `Pipeline` (incl. `"passthrough"`/`None`), `ColumnTransformer` (every column selector, `drop`, `passthrough`, `remainder`, `transformer_weights`), `FeatureUnion`, `TransformedTargetRegressor` |
+| Imputation | `SimpleImputer` (numeric and string, all strategies, `add_indicator`), `MissingIndicator` |
+| Scaling | `StandardScaler`, `MinMaxScaler` (incl. `clip`), `RobustScaler`, `MaxAbsScaler`, `Normalizer`, `Binarizer`, `PowerTransformer` |
+| Encoding | `OneHotEncoder`, `OrdinalEncoder` (unknown and infrequent categories, `drop`, missing categories), `KBinsDiscretizer` |
+| Features | `PolynomialFeatures`, `SplineTransformer` (all extrapolations), `FunctionTransformer` with a NumPy function (`np.log1p`, `np.sin`, `np.clip`, ...) |
+| Linear | `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `SGDRegressor`, `LogisticRegression`, `SGDClassifier` |
+| Trees | `DecisionTree*`, `RandomForest*`, `ExtraTrees*`, `GradientBoosting*`, `HistGradientBoosting*` (numeric splits), all as one `ai.onnx.ml:5` `TreeEnsemble` with float64 thresholds |
+
+Anything else, including a `FunctionTransformer` wrapping a lambda, is reported by
+`check` with the step path and a fix hint instead of being exported.
+
+## Known limitations
+
+- **Last-bit differences in transcendental functions.** ONNX Runtime's `sin`, `cos`,
+  `log`, ... can differ from NumPy's in the last bit. A tree model fitted on such a
+  function of a few discrete values (say `np.cos(2 * np.pi * weekday / 7)`) can split
+  between two values one ulp apart. Parity verification catches this and `export` fails
+  with `SKL007`; round the feature before the model.
+- **float32-only kernels.** ONNX Runtime has no float64 `Erf`, `Asin`, `Acos` or `Atan`.
+  These run in float32 between two casts and `check` warns (`SKL006`).
+- **String nulls.** `None`, `NaN` and `pd.NA` in a string column all become one missing
+  value. scikit-learn treats `None` and `NaN` as different categories.
+- **`handle_unknown="error"`.** scikit-learn raises on unknown categories; the graph
+  encodes them as all zeros (`OneHotEncoder`) or `NaN` (`OrdinalEncoder`) and `check`
+  warns.
 
 ## Targets
 

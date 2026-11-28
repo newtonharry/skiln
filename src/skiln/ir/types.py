@@ -15,6 +15,14 @@ Precision = Literal["float64", "float32"]
 TARGET_TIERS: tuple[TargetTier, ...] = ("onnx-strict", "onnx-boundary", "split-auto")
 PRECISIONS: tuple[Precision, ...] = ("float64", "float32")
 
+STRING_NULL = "\x00skiln:null\x00"
+"""What a null in a nullable string column becomes at the graph boundary.
+
+ONNX string tensors have no null, so the serving runtime replaces None/NaN/NA in a
+nullable string column with this token, and compiled graphs test for it wherever
+scikit-learn tests for a missing category. Real strings equal to it are rejected.
+"""
+
 Dim = int | str | None
 """One tensor dimension: a fixed size, a symbolic name (e.g. ``"N"``), or unknown."""
 

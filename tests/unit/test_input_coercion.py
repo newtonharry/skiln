@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import replace
 from typing import Any
 
@@ -11,7 +12,7 @@ import polars as pl
 import pytest
 
 import skiln
-from skiln.ir.types import ColumnSchema, DType
+from skiln.ir.types import STRING_NULL, ColumnSchema, DType
 from skiln.runtime import BundleIntegrityError, PortableModel
 from skiln.runtime.model import _coerce
 from tests.conftest import linear_reference
@@ -262,3 +263,37 @@ def test_graph_outputs_must_match_the_task(
     mislabeled = PortableModel(transform_model.onnx_bytes, as_regression)
     with pytest.raises(BundleIntegrityError, match=r"must have: \[.prediction.\]"):
         mislabeled.predict({"a": [1.0], "city": ["syd"]})
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max, reason="longdouble is float64 here"
+)
+def test_longdouble_overflow_is_an_input_error_not_a_warning(
+    regression_model: PortableModel,
+) -> None:
+    huge = np.array([[np.longdouble("1e400"), 1.0]], dtype=np.longdouble)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no RuntimeWarning from the narrowing cast
+        with pytest.raises(
+            skiln.InputValidationError, match=r"\(float64\) has finite values beyond"
+        ):
+            regression_model.predict(huge)
+    fine = np.array([[np.longdouble("1.5"), 2.0]], dtype=np.longdouble)
+    np.testing.assert_array_equal(regression_model.predict(fine), [2.0 * 1.5 - 0.5 * 2.0 + 0.25])
+
+
+def test_nullable_string_columns_map_nulls_to_the_null_token(
+    transform_model: PortableModel,
+) -> None:
+    nullable = replace(
+        transform_model.manifest,
+        input_schema=replace(
+            transform_model.manifest.input_schema,
+            columns=(ColumnSchema("a", DType.FLOAT64), ColumnSchema("city", DType.STRING)),
+        ),
+    )
+    model = PortableModel(transform_model.onnx_bytes, nullable)
+    out = model.transform({"a": [1.0, 1.0], "city": np.array(["syd", None], dtype=object)})
+    np.testing.assert_array_equal(out, [[2.0, 1.0], [2.0, 0.0]])  # the null token is not "syd*"
+    with pytest.raises(skiln.InputValidationError, match="reserved null token"):
+        model.transform({"a": [1.0], "city": [STRING_NULL]})

@@ -243,3 +243,41 @@ def test_serving_load_imports_no_compiler_stack(
     prediction, imported = result.stdout.strip().splitlines()
     assert json.loads(prediction) == linear_reference(np.ones((2, 2))).tolist()
     assert imported == "[]"
+
+
+def test_exported_bundle_serves_without_compiler_stack(tmp_path: Path) -> None:
+    from sklearn.compose import ColumnTransformer
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"km": rng.normal(size=200), "state": rng.choice(["NSW", "VIC", "QLD"], 200)})
+    y = np.where(df["state"] == "NSW", "dear", "cheap")
+    pipe = make_pipeline(
+        ColumnTransformer(
+            [("oh", OneHotEncoder(handle_unknown="ignore"), ["state"])], remainder="passthrough"
+        ),
+        HistGradientBoostingClassifier(max_iter=10),
+    ).fit(df, y)
+    bundle = tmp_path / "b"
+    skiln.export(pipe, df, to=bundle)
+    expected = pipe.predict(df.iloc[:3]).tolist()
+    code = textwrap.dedent(
+        f"""
+        import sys
+        import numpy as np
+        import skiln
+        model = skiln.load({str(bundle)!r})
+        X = {{"km": np.array({df["km"].iloc[:3].tolist()!r}), "state": np.array({df["state"].iloc[:3].tolist()!r}, dtype=object)}}
+        print(model.predict(X).tolist())
+        banned = {{"sklearn", "polars", "pandas", "onnx", "spox", "xgboost", "lightgbm", "skrub", "scipy"}}
+        print(sorted(m for m in sys.modules if m.split(".")[0] in banned))
+        """  # noqa: E501
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    prediction, imported = result.stdout.strip().splitlines()
+    assert json.loads(prediction.replace("'", '"')) == expected
+    assert imported == "[]"

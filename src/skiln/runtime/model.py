@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 
-from skiln.ir.types import ColumnSchema, DType
+from skiln.ir.types import STRING_NULL, ColumnSchema, DType
 from skiln.runtime.bundle import BundleIntegrityError, read_bundle, write_bundle
 from skiln.runtime.manifest import BundleManifest
 
@@ -220,11 +220,11 @@ def _coerce(values: Any, col: ColumnSchema) -> np.ndarray[Any, Any]:
 
 def _coerce_floats(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
     target = _NP_DTYPES[col.dtype]
-    if target == np.float32 and arr.dtype.kind == "f":
-        limit = np.finfo(np.float32).max
+    if arr.dtype.kind == "f" and arr.dtype.itemsize > target.itemsize:  # e.g. longdouble
+        limit = np.finfo(target).max
         if (np.isfinite(arr) & (np.abs(arr) > limit)).any():
             raise InputValidationError(
-                f"column {col.name!r} (float32) has finite values beyond +/-{limit:.6e}"
+                f"column {col.name!r} ({col.dtype}) has finite values beyond +/-{limit:.6e}"
             )
     out = arr.astype(target)
     if not col.nullable and np.isnan(out).any():
@@ -292,9 +292,15 @@ def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[
     if arr.dtype.kind not in "UTO":  # T: NumPy 2 StringDType
         raise InputValidationError(f"column {col.name!r} must be strings, got {arr.dtype}")
     out = arr.astype(object)
-    if any(_is_null(v) for v in out):
-        # shortcut: string nulls are rejected; define a null token in the compiler (Milestone 1).
-        raise InputValidationError(f"column {col.name!r} (string) contains nulls")
+    nulls = np.array([_is_null(v) for v in out], dtype=bool)
+    if nulls.any():
+        if not col.nullable:
+            raise InputValidationError(f"column {col.name!r} (string) contains nulls")
+        out[nulls] = STRING_NULL
     if not all(isinstance(v, str) for v in out):
         raise InputValidationError(f"column {col.name!r} must contain only str values")
+    if (out[~nulls] == STRING_NULL).any():
+        raise InputValidationError(
+            f"column {col.name!r} contains skiln's reserved null token {STRING_NULL!r}"
+        )
     return out

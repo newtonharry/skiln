@@ -69,11 +69,12 @@ packages = ["skiln"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["onnxruntime", "onnxruntime.*"]
+module = ["onnxruntime", "onnxruntime.*", "sklearn", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+python_files = ["test_*.py", "pool_*.py"]
 addopts = "-ra --strict-markers"
 markers = [
     "ood: out-of-distribution adversarial parity checks (default suite)",

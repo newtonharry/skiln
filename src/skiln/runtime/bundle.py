@@ -56,7 +56,6 @@ def write_bundle(
             f"{target} is a non-empty directory that is not a skiln bundle; refusing to "
             "replace it. Choose a new or empty directory."
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex[:12]
     tmp = target.parent / f".{target.name}.tmp-{token}"
     old = target.parent / f".{target.name}.old-{token}"
@@ -72,6 +71,7 @@ def write_bundle(
     written = dataclasses.replace(manifest, artifacts=artifacts)
     files[MANIFEST_FILE] = written.to_json().encode()
 
+    target.parent.mkdir(parents=True, exist_ok=True)  # only after serialization succeeded
     tmp.mkdir()
     try:
         for name, data in files.items():
@@ -181,8 +181,12 @@ def _read_bundle_file(root: Path, name: str) -> bytes | None:
         return None
     except OSError as exc:  # ELOOP: swapped for a symlink after the checks above
         raise BundleIntegrityError(f"{file} cannot be opened as a regular file: {exc}") from exc
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:  # fd must be closed on every path until fdopen owns it
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BundleIntegrityError(f"{file} is not a regular file")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
         os.close(fd)
-        raise BundleIntegrityError(f"{file} is not a regular file")
-    with os.fdopen(fd, "rb") as fh:
+        raise
+    with fh:
         return fh.read()

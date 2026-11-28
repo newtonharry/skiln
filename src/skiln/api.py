@@ -12,10 +12,11 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 from skiln.ir.diagnostics import PortabilityReport
-from skiln.ir.types import Precision, TargetTier
+from skiln.ir.types import PRECISIONS, TARGET_TIERS, Precision, TargetTier
 from skiln.runtime.model import PortableModel, load_bundle
 
 VerifyMode = Literal["adversarial", "sample", "none"]
+VERIFY_MODES: tuple[VerifyMode, ...] = ("adversarial", "sample", "none")
 
 
 def export(
@@ -31,10 +32,22 @@ def export(
 ) -> PortableModel:
     """Compile a fitted pipeline to a verified ``PortableModel``; save it to ``to`` if given.
 
-    Raises ``PortabilityError`` (carrying the report) if any step cannot be compiled to
-    ``target`` or fails parity within ``atol``/``rtol``.
+    ``sample`` is representative input (numpy array, pandas or polars DataFrame): it fixes
+    the input schema and is the parity-check data. Raises ``PortabilityError`` (carrying
+    the report) if any step cannot be compiled to ``target`` or the compiled model differs
+    from ``pipeline`` beyond ``atol``/``rtol``; an unverified broken model is never returned.
     """
-    raise NotImplementedError("Implemented in Milestone 1")
+    from skiln.compiler import compile_pipeline
+
+    _check_args(target, precision, verify)
+    compiled = compile_pipeline(
+        pipeline, sample, target=target, precision=precision, verify=verify, atol=atol, rtol=rtol
+    )
+    compiled.report.raise_for_errors()
+    assert compiled.model is not None
+    if to is not None:
+        compiled.model.save(to)
+    return compiled.model
 
 
 def check(
@@ -47,8 +60,27 @@ def check(
     atol: float = 1e-5,
     rtol: float = 1e-5,
 ) -> PortabilityReport:
-    """Report whether ``pipeline`` can be exported to ``target`` without exporting it."""
-    raise NotImplementedError("Implemented in Milestone 1")
+    """Report whether ``pipeline`` can be exported to ``target`` without exporting it.
+
+    Never raises for portability problems: each one is a ``Diagnostic`` with the step it
+    came from and a fix hint. With ``verify != "none"`` the compiled graph is also
+    parity-checked on ``sample``.
+    """
+    from skiln.compiler import compile_pipeline
+
+    _check_args(target, precision, verify)
+    return compile_pipeline(
+        pipeline, sample, target=target, precision=precision, verify=verify, atol=atol, rtol=rtol
+    ).report
+
+
+def _check_args(target: str, precision: str, verify: str) -> None:
+    if target not in TARGET_TIERS:
+        raise ValueError(f"target must be one of {list(TARGET_TIERS)}, got {target!r}")
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {list(PRECISIONS)}, got {precision!r}")
+    if verify not in VERIFY_MODES:
+        raise ValueError(f"verify must be one of {list(VERIFY_MODES)}, got {verify!r}")
 
 
 def load(

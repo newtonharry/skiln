@@ -90,6 +90,19 @@ behaviour change in a new ORT release shows up as a test failure.
    Milestone 1 ingress guard therefore also has to bound the mantissa length and the
    exponent, and send anything outside that range to the null path.
 
+### Further quirks found in Milestone 1
+
+3. **No float64 kernels for `Erf`, `Tan`, `Asin`, `Acos`, `Atan`** (ORT 1.32 CPU). The
+   legalizer lowers `Tan` to `Sin / Cos` and runs the others in float32 between two
+   casts, with an `SKL006` warning.
+4. **Transcendental functions are not bit-identical to NumPy.** NumPy's SIMD `cos`
+   returns `cos(4*pi/7)` as `-0.22252093395631434`; ORT returns `-0.22252093395631442`.
+   Trees fitted on such features can split on that last bit, so parity verification,
+   not the emitter, is the guard (`SKL007`).
+5. **`Clip`, `Max` and `Sign` propagate NaN**, matching NumPy, and the double
+   `LabelEncoder` (`keys_tensor`) matches a NaN key, so missing numeric categories need
+   no special casing.
+
 ## Decision
 
 Use **raw `onnx.helper` / `numpy_helper`** wrapped in a thin internal skiln graph
