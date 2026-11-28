@@ -119,14 +119,17 @@ def load_model(path: str) -> Any:
     if not file.is_file():
         raise CliError(f"model file {path!r} does not exist")
     suffix = file.suffix.lower()
-    if suffix == ".joblib":
-        return importlib.import_module("joblib").load(file)
-    if suffix in (".pkl", ".pickle"):
+    if suffix not in (".joblib", ".pkl", ".pickle"):
+        raise CliError(f"unsupported model format {suffix!r}: use .joblib, .pkl or .pickle")
+    try:
+        if suffix == ".joblib":
+            return importlib.import_module("joblib").load(file)
         import pickle
 
         with open(file, "rb") as fh:
             return pickle.load(fh)
-    raise CliError(f"unsupported model format {suffix!r}: use .joblib, .pkl or .pickle")
+    except Exception as exc:  # any unpickling failure: a corrupt or foreign file
+        raise CliError(f"cannot read model file {path!r}: {type(exc).__name__}: {exc}") from None
 
 
 def load_sample(path: str, frame: str = "pandas") -> Any:
@@ -134,6 +137,21 @@ def load_sample(path: str, frame: str = "pandas") -> Any:
     if not file.is_file():
         raise CliError(f"sample file {path!r} does not exist")
     suffix = file.suffix.lower()
+    if suffix not in (".parquet", ".csv", ".npy", ".npz", ".pkl", ".pickle"):
+        raise CliError(
+            f"unsupported sample format {suffix!r}: use .parquet, .csv, .npy, .npz or .pkl"
+        )
+    try:
+        sample = _read_sample(file, suffix, frame)
+    except Exception as exc:  # a corrupt file: every reader raises its own error types
+        raise CliError(f"cannot read sample file {path!r}: {type(exc).__name__}: {exc}") from None
+    if isinstance(sample, list):
+        raise CliError(f"{path!r} must hold exactly one array, found {sample}")
+    return sample
+
+
+def _read_sample(file: Path, suffix: str, frame: str) -> Any:
+    """The sample in ``file``; for an ``.npz`` without exactly one array, its key list."""
     if suffix in (".parquet", ".csv"):
         lib = importlib.import_module(frame)  # polars or pandas
         reader = "read_parquet" if suffix == ".parquet" else "read_csv"
@@ -141,23 +159,24 @@ def load_sample(path: str, frame: str = "pandas") -> Any:
     if suffix in (".npy", ".npz"):
         import numpy as np
 
-        loaded = np.load(file, allow_pickle=False)
         if suffix == ".npy":
-            return loaded
-        if len(loaded.files) != 1:
-            raise CliError(f"{path!r} must hold exactly one array, found {loaded.files}")
-        return loaded[loaded.files[0]]
-    if suffix in (".pkl", ".pickle"):
-        import pickle
+            return np.load(file, allow_pickle=False)
+        with np.load(file, allow_pickle=False) as loaded:
+            if len(loaded.files) != 1:
+                return list(loaded.files)
+            return loaded[loaded.files[0]]
+    import pickle
 
-        with open(file, "rb") as fh:
-            return pickle.load(fh)
-    raise CliError(f"unsupported sample format {suffix!r}: use .parquet, .csv, .npy, .npz or .pkl")
+    with open(file, "rb") as fh:
+        return pickle.load(fh)
 
 
 def _emit(args: argparse.Namespace, payload: dict[str, Any], text: str) -> None:
     if args.json:
-        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, default=repr) + "\n")
+        from skiln.ir.diagnostics import json_safe
+
+        text = json.dumps(json_safe(payload), indent=2, sort_keys=True, allow_nan=False)
+        sys.stdout.write(text + "\n")
     else:
         print(text)
 
@@ -254,12 +273,16 @@ def _inspect(args: argparse.Namespace) -> int:
     try:
         model = _load(args.bundle)
     except BundleIntegrityError as exc:
-        print(f"skiln inspect: {exc}", file=sys.stderr)
+        if args.json:
+            _emit(args, {"ok": False, "bundle": args.bundle, "error": str(exc)}, "")
+        else:
+            print(f"skiln inspect: {exc}", file=sys.stderr)
         return 1
     m = model.manifest
     meta = m.metadata
     parity = model.parity_report
     summary = {
+        "ok": True,
         "bundle": args.bundle,
         "integrity": {"ok": True, "artifacts": {k: a.sha256 for k, a in m.artifacts.items()}},
         "manifest": m.to_dict(),
@@ -459,8 +482,15 @@ def _runner_parity(
             return "runner_parity", False, f"runner exited {done.returncode}: {' | '.join(tail)}"
         if not out.is_file():
             return "runner_parity", False, f"runner wrote no {out.name}"
-        with np.load(out, allow_pickle=False) as got:
-            actual = {k: got[k] for k in got.files}
+        try:
+            with np.load(out, allow_pickle=False) as got:
+                actual = {k: got[k] for k in got.files}
+        except Exception as exc:  # not an .npz, corrupt, or object arrays (pickles)
+            return (
+                "runner_parity",
+                False,
+                (f"cannot read the runner's {out.name}: {type(exc).__name__}: {exc}"),
+            )
     problems = []
     for name, exp in expected.items():
         if name not in actual:

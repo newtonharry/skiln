@@ -538,6 +538,30 @@ def test_simple_imputer_non_string_fill_for_a_string_column_is_unsupported() -> 
     assert "non-string values [0]" in report.errors[0].message
 
 
+@pytest.mark.parametrize("data", [[None, None, None, "a", "b"], [None] * 5])
+def test_simple_imputer_with_a_none_statistic_keeps_the_column_and_fails_closed(
+    data: list[str | None],
+) -> None:
+    import warnings
+
+    import polars as pl
+
+    df = pl.DataFrame({"s": data}, schema={"s": pl.String})
+    pipe = Pipeline(
+        [
+            ("imp", SimpleImputer(strategy="most_frequent")),  # missing_values=np.nan
+            ("ohe", OneHotEncoder(sparse_output=False)),
+        ]
+    ).fit(df)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no "Skipping features" warning: the column stays
+        assert pipe[0].transform(df).shape == (5, 1)
+    assert pipe[0].statistics_.tolist() == [None]
+    report = skiln.check(pipe, df)
+    assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+    assert "non-string values [None]" in report.errors[0].message
+
+
 @pytest.mark.parametrize("bounds", [{"a_min": [0.0, 0.0, 0.0]}, {"a_max": np.ones((1, 3))}])
 def test_clip_with_array_bounds_is_rejected(bounds: dict[str, object]) -> None:
     ft = FunctionTransformer(np.clip, kw_args={"a_min": -1.0, "a_max": 1.0, **bounds}).fit(X)

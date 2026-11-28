@@ -101,6 +101,21 @@ def compile_split(
     from skiln.compiler import build
     from skiln.verify.parity import verify as run_parity
 
+    if type(pipeline).__name__ == "TransformedTargetRegressor" and not hasattr(
+        pipeline, "regressor_"
+    ):
+        return _failed(
+            precision,
+            [
+                Diagnostic(
+                    DiagnosticCode.UNSUPPORTED_ESTIMATOR,
+                    Severity.ERROR,
+                    "TransformedTargetRegressor is not fitted",
+                    Provenance((), "TransformedTargetRegressor"),
+                    "fit the pipeline before exporting",
+                )
+            ],
+        )
     inner, path = _unwrap(pipeline)
     steps = _steps(inner) if inner is not None else [("", pipeline)]
     attempts: list[Diagnostic | None] = []

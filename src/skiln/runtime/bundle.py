@@ -140,7 +140,9 @@ def read_bundle(path: str | os.PathLike[str]) -> BundleFiles:
     Bundle files must be regular files directly inside ``path``; symlinks are rejected so a
     bundle cannot make the loader read files outside it. A manifest that declares
     boundary steps (``metadata.boundary``) or a split prefix (``metadata.split``) must list
-    ``boundary.json`` / ``prefix.pkl`` among its hashed artifacts.
+    ``boundary.json`` / ``prefix.pkl`` among its hashed artifacts, and only an
+    ``onnx-boundary`` / ``split-auto`` bundle may carry them (checked before any artifact is
+    read, so ``prefix.pkl`` is never handed out for another target).
     """
     root = Path(path)
     raw_manifest = _read_bundle_file(root, MANIFEST_FILE)
@@ -156,9 +158,25 @@ def read_bundle(path: str | os.PathLike[str]) -> BundleFiles:
     except ManifestError as exc:
         raise BundleIntegrityError(f"{manifest_path}: invalid manifest: {exc}") from exc
 
+    boundary_meta = manifest.metadata.get(BOUNDARY_KEY)
+    split_meta = manifest.metadata.get(SPLIT_KEY)
+    for key, meta, owner in (
+        (BOUNDARY_KEY, boundary_meta, "onnx-boundary"),
+        (SPLIT_KEY, split_meta, "split-auto"),
+    ):
+        if meta is not None and not isinstance(meta, dict):
+            raise BundleIntegrityError(
+                f"{manifest_path}: metadata.{key} must be an object, got {type(meta).__name__}"
+            )
+        artifact = "boundary" if key == BOUNDARY_KEY else "prefix"
+        if manifest.target != owner and (meta is not None or artifact in manifest.artifacts):
+            raise BundleIntegrityError(
+                f"{manifest_path}: a target={manifest.target!r} bundle cannot carry "
+                f"metadata.{key} or a {artifact} artifact (only {owner} bundles do)"
+            )
     declared = {
-        "boundary": BOUNDARY_KEY in manifest.metadata,
-        "prefix": bool((manifest.metadata.get(SPLIT_KEY) or {}).get("prefix_steps")),
+        "boundary": boundary_meta is not None,
+        "prefix": bool((split_meta or {}).get("prefix_steps")),
     }
     for key, needed in declared.items():
         file_name = BOUNDARY_FILE if key == "boundary" else PREFIX_FILE

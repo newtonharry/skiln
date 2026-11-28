@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import pickle
@@ -282,3 +283,103 @@ def test_split_bundle_serves_in_a_fresh_process(split_bundle: Path) -> None:
     )
     pipe_out = skiln.load(split_bundle).predict(pd.DataFrame({"a": [0.5, -1.0], "b": [2.0, 0.0]}))
     assert json.loads(result.stdout.strip()) == pipe_out.round(6).tolist()
+
+
+def _pin(bundle: Path, manifest: dict[str, Any], **files: bytes) -> None:
+    """Write ``files`` and re-pin their hashes in ``manifest`` (a deliberate forgery)."""
+    for key, data in files.items():
+        entry = manifest["artifacts"][key]
+        (bundle / entry["path"]).write_bytes(data)
+        entry |= {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("target", ["onnx-strict", "onnx-boundary"])
+def test_forged_non_split_bundle_with_a_pinned_prefix_never_unpickles(
+    split_bundle: Path, tmp_path: Path, target: str
+) -> None:
+    bundle = _copy(split_bundle, tmp_path / "f")
+    marker = tmp_path / "marker"
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["target"] = target  # metadata.split and artifacts.prefix stay
+    _pin(bundle, manifest, prefix=pickle.dumps(_Boom(str(marker))))
+    with pytest.raises(BundleIntegrityError, match="split-auto"):
+        skiln.load(bundle)
+    assert not marker.exists()  # the malicious pickle never ran
+
+
+def test_portable_model_refuses_a_prefix_outside_split_auto(
+    split_bundle: Path, tmp_path: Path
+) -> None:
+    marker = tmp_path / "marker"
+    model = skiln.load(split_bundle)
+    strict = dataclasses.replace(model.manifest, target="onnx-strict")
+    with pytest.raises(BundleIntegrityError, match="split-auto"):
+        skiln.PortableModel(model.onnx_bytes, strict, prefix=pickle.dumps(_Boom(str(marker))))
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("key", ["split", "boundary"])
+@pytest.mark.parametrize("value", ["not-a-dict", [1, 2], 3])
+def test_non_object_split_or_boundary_metadata_is_an_integrity_error(
+    split_bundle: Path, tmp_path: Path, key: str, value: Any
+) -> None:
+    bundle = _copy(split_bundle, tmp_path / "m")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["metadata"][key] = value
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleIntegrityError, match=f"metadata.{key} must be an object"):
+        skiln.load(bundle)
+
+
+def test_boundary_metadata_is_refused_outside_onnx_boundary(
+    split_bundle: Path, tmp_path: Path
+) -> None:
+    bundle = _copy(split_bundle, tmp_path / "b")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    manifest["metadata"]["boundary"] = {"version": "1.0", "outputs": []}
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleIntegrityError, match="only onnx-boundary"):
+        skiln.load(bundle)
+
+
+SPLIT_SHAPES = {
+    "raw": lambda: Pipeline([("sc", StandardScaler()), ("m", Ridge())]).fit(PDF, Y),
+    "ndarray": lambda: Pipeline([("p", ToArray()), ("m", Ridge())]).fit(PDF, Y),
+    "sparse": lambda: Pipeline([("p", ToSparse()), ("sc", MaxAbsScaler()), ("m", Ridge())]).fit(
+        PDF, Y
+    ),
+    "pandas": lambda: Pipeline([("p", PandasFeatures()), ("m", Ridge())]).fit(PDF, Y),
+    "ttr": lambda: TransformedTargetRegressor(
+        regressor=Pipeline([("p", PandasFeatures()), ("m", Ridge())]),
+        func=np.log1p,
+        inverse_func=np.expm1,
+    ).fit(PDF, np.abs(Y)),
+}
+
+
+@pytest.mark.parametrize("shape", list(SPLIT_SHAPES))
+def test_manifest_schema_pins_every_split_metadata_field(shape: str, tmp_path: Path) -> None:
+    model = skiln.export(SPLIT_SHAPES[shape](), PDF, target="split-auto", verify="none")
+    manifest = json.loads((model.save(tmp_path / "b") / "manifest.json").read_text())
+    validator = jsonschema.Draft202012Validator(MANIFEST_JSON_SCHEMA_V1)
+    validator.validate(manifest)
+    split = manifest["metadata"]["split"]
+    assert len(split) == 11
+    for key in split:
+        broken = json.loads(json.dumps(manifest))
+        del broken["metadata"]["split"][key]
+        with pytest.raises(jsonschema.ValidationError, match=repr(key)):
+            validator.validate(broken)
+    broken = json.loads(json.dumps(manifest))
+    broken["metadata"]["split"] |= {"handoff_kind": "arrow", "extra": 1}
+    assert len(list(validator.iter_errors(broken))) == 2
+
+
+def test_unfitted_transformed_target_regressor_is_a_clean_skl001() -> None:
+    inner = Pipeline([("feat", PandasFeatures()), ("sc", StandardScaler()), ("m", Ridge())])
+    ttr = TransformedTargetRegressor(regressor=inner, func=np.log1p, inverse_func=np.expm1)
+    report = skiln.check(ttr, PDF, target="split-auto")
+    (error,) = report.errors
+    assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR
+    assert error.message == "TransformedTargetRegressor is not fitted"

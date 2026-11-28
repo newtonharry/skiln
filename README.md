@@ -285,19 +285,21 @@ express, the whole chain is lifted: it becomes one extra graph input
 the step keeps compiling to ONNX on top of it. A later boundary op extends the chain (the
 earlier input is dropped), so each input is a maximal ingress chain, e.g.
 `strip_chars -> to_lowercase -> replace -> slice`. Ops `onnx-strict` already compiles stay
-in the graph (a normalisation feeding an encoder is still a `RegexFullMatch`).
+in the graph (a normalisation feeding an encoder is still a `RegexFullMatch`), unless the
+vocabulary has more than 512 values or a case change meets non-ASCII categories (final
+sigma, Unicode 16): then the normalised column is lifted to the boundary instead.
 `skiln.check` lists each boundary step as an `INFO` diagnostic and in
 `report.details["boundary"]`.
 
 | Boundary op | Polars |
 | --- | --- |
 | `slice`, `head`, `tail` | `str.slice(offset, length)` (negative offsets, Unicode code points), `str.head`, `str.tail` |
-| `replace` | `str.replace(..., n=)` / `str.replace_all`, literal or regex: a Rust-regex subset executed exactly (literals, `.`, classes, `\d`, `\s`, anchors, groups, alternation, greedy and lazy quantifiers, `$1` / `${1}` references, Rust's empty-match rules); `\w`, `\b`, inline flags, named groups and Unicode classes are rejected (`SKL005`) |
+| `replace` | `str.replace(..., n=)` / `str.replace_all`, literal or regex: a Rust-regex subset executed exactly (literals, `.`, classes, `\d`, `\s`, anchors, groups, alternation, greedy and lazy quantifiers with counts up to 1000, `$1` / `${1}` references, Rust's empty-match rules); `\w`, `\b`, `\D` inside a class, inline flags, named groups and Unicode classes are rejected (`SKL005`) |
 | `strip_chars` | `str.strip_chars` / `_start` / `_end` (Unicode `White_Space` or given characters; internal spaces kept) |
 | `to_lowercase`, `to_uppercase` | full Unicode 16 case mapping with final sigma, as Polars 1.44 |
 | `len_chars`, `fill_null` | `str.len_chars()`, `fill_null("...")` on a string chain |
 | `strptime` | `str.strptime` / `to_date` / `to_datetime` with chrono formats built from `%Y %y %m %d %e %j %H %k %I %l %M %S %f %.f %.3f %.6f %.9f %3f %6f %9f %p %P %b %h %B %T %D %F %R` (Polars' fixed-width fast path and chrono's grammar reproduced, `strict=True` raising, `time_zone=` with `ambiguous=`) |
-| `replace_time_zone`, `convert_time_zone`, `field`, `date` | `.dt.replace_time_zone` (`ambiguous`, `non_existent`), `.dt.convert_time_zone`, and `.dt.year/month/day/hour/minute/second/weekday/ordinal_day/date` in a non-UTC zone (stdlib `zoneinfo`) |
+| `replace_time_zone`, `convert_time_zone`, `field`, `date` | `.dt.replace_time_zone` (`ambiguous`, `non_existent`), `.dt.convert_time_zone`, and `.dt.year/month/day/hour/minute/second/weekday/ordinal_day/date` in a non-UTC zone (stdlib `zoneinfo`, with chrono-tz's rule horizon: offsets after 2099 stay as at the end of 2099; nanosecond epochs wrap around int64 as in Polars) |
 
 `None` and `""` stay distinct across the boundary: string nulls travel as the reserved
 token, integer and datetime nulls as `INT64_MIN`. `boundary.json` is versioned,

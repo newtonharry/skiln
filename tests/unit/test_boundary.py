@@ -21,7 +21,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, OneHotEncoder
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder
 
 import skiln
 from skiln import BundleIntegrityError, DiagnosticCode, InputValidationError, Severity
@@ -133,6 +133,26 @@ def test_regex_features_that_differ_between_engines_are_rejected(pattern: str) -
         B.translate_regex(pattern)
 
 
+@pytest.mark.parametrize("pattern", [r"\d", r"\D", r"[\d]", r"[^\d]", r"[x\d]", r"\d+"])
+def test_digit_classes_match_polars_on_every_code_point(pattern: str) -> None:
+    text = "".join(chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF)
+    expected = pl.Series([text]).str.replace_all(pattern, "#").item()
+    assert B.replace(text, pattern, "#", False, -1) == expected
+
+
+def test_negated_digit_escape_inside_a_class_is_rejected() -> None:
+    with pytest.raises(B.BoundaryError, match=r"\\D"):
+        B.translate_regex(r"[a\D]")
+
+
+@pytest.mark.parametrize("pattern", ["a{999999}", "a{1001}", "a{2,999999}", "(ab){0,5000}"])
+def test_huge_repeat_counts_are_rejected(pattern: str) -> None:
+    with pytest.raises(B.BoundaryError, match="repeat count above 1000"):
+        B.translate_regex(pattern)
+    assert B.translate_regex("a{1000}") == "a{1000}"
+    assert B.replace("aaaa", "a{2,1000}", "x", False, -1) == "x"
+
+
 FORMATS = [
     "%m/%d/%Y", "%d-%b-%Y", "%d.%m.%Y", "%Y/%m/%d %I:%M %p", "%Y-%m-%d %H:%M:%S.%f",
     "%Y-%m-%d %H:%M:%S%.f", "%d %B %Y", "%y%m%d", "%Y%m%d", "%Y-%j", "%d/%m/%Y %H:%M",
@@ -165,6 +185,37 @@ def test_strptime_matches_polars_including_invalid_and_quirky_strings(fmt: str, 
         "unit": unit, "time_zone": None, "strict": False, "ambiguous": "raise",
     }  # fmt: skip
     assert B._strptime(op, list(DATE_STRINGS)) == expected
+
+
+FAST_PATH = [  # Polars' fixed-width parser keeps reading the format after %3f/%6f/%9f
+    ("%Y-%m-%d %H:%M:%S.%3fZ", "2024-01-02 03:04:05.123"),
+    ("%Y-%m-%d %H:%M:%S.%3fZ", "2024-01-02 03:04:05.123Z"),
+    ("%Y-%m-%d %H:%M:%S.%3fZ", "2024-01-02 03:04:05.123X"),
+    ("%Y-%m-%d %H:%M:%S.%3fZ", "-2024-01-02 03:04:05.123Z"),
+    ("%Y-%m-%d %H:%M:%S.%3fZ", "-2024-01-02 03:04:05.123"),
+    ("%Y-%m-%d %H:%M:%S.%6f UTC", "2024-01-02 03:04:05.123456"),
+    ("%Y-%m-%d %H:%M:%S.%6f UTC", "2024-01-02 03:04:05.123456 UTC"),
+    ("%Y%m%d%H%M%S%9f!", "20240102030405123456789!"),
+    ("%3f %Y-%m-%d %H:%M:%S", "123"),
+    ("%3f %Y-%m-%d %H:%M:%S", "123 2024-01-02 03:04:05"),
+    ("%y%m%d %H:%M:%S.%3fZ", "2a0102 03:04:05.123Z"),
+    ("%y%m%d %H:%M:%S.%3fZ", "2a0102 03:04:05.123"),
+    ("%y%m%d %H:%M:%S.%3fZ", "-10102 03:04:05.123Z"),
+    ("%d %b %Y %H:%M:%S.%6fZ", "02 Jan 2024 03:04:05.123456Z"),
+]
+
+
+@pytest.mark.parametrize(("fmt", "s"), FAST_PATH)
+@pytest.mark.parametrize("unit", ["ns", "us", "ms"])
+def test_fixed_width_fast_path_reads_the_format_past_fractional_seconds(
+    fmt: str, s: str, unit: str
+) -> None:
+    expected = pl.Series([s]).str.strptime(pl.Datetime(unit), fmt, strict=False)  # type: ignore[arg-type]
+    op = {
+        "op": "strptime", "format": fmt, "to": "datetime", "unit": unit, "time_zone": None,
+        "strict": False, "ambiguous": "raise",
+    }  # fmt: skip
+    assert B._strptime(op, [s]) == expected.to_physical().to_list()
 
 
 @pytest.mark.parametrize("fmt", ["%z %Y", "%a %d %m %Y", "%%%Y-%m-%d", "%Y-%m-%d %H", "%I:%M %Y"])
@@ -211,6 +262,97 @@ def test_localising_dst_gaps_and_folds_matches_polars(ambiguous: str) -> None:
         B._apply({**op, "non_existent": "raise"}, B.VType("datetime", "us", None), raw)
     with pytest.raises(B.BoundaryInputError, match="ambiguous"):
         B._apply({**op, "ambiguous": "raise"}, B.VType("datetime", "us", None), raw[:1])
+
+
+def _wall_clock(op_zone: str | None, unit: str, values: list[int], zone: str | None) -> list[Any]:
+    op = {"op": "replace_time_zone", "time_zone": op_zone, "ambiguous": "earliest",
+          "non_existent": "null"}  # fmt: skip
+    return B._apply(op, B.VType("datetime", unit, zone), values)
+
+
+@pytest.mark.parametrize(
+    ("wall", "zone"),
+    [
+        ("2262-04-11 23:00:00", "America/Los_Angeles"),
+        ("2262-04-11 16:00:00", "America/Los_Angeles"),
+        ("1677-09-21 00:12:44", "Asia/Tokyo"),
+        ("1677-09-21 00:00:00", "Asia/Tokyo"),
+    ],
+)
+def test_replace_time_zone_wraps_int64_nanoseconds_like_polars(wall: str, zone: str) -> None:
+    naive = pl.Series([wall]).str.strptime(pl.Datetime("ns"), "%Y-%m-%d %H:%M:%S")
+    raw = naive.to_physical().to_list()
+    expected = naive.dt.replace_time_zone(zone).to_physical().to_list()
+    got = _wall_clock(zone, "ns", raw, None)
+    assert got == expected
+    assert B._to_graph(got, B.VType("datetime", "ns", zone), "t").tolist() == expected
+    back = naive.dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+    assert _wall_clock(None, "ns", raw, "UTC") == raw
+    expected_wall = back.dt.replace_time_zone(None).to_physical().to_list()
+    assert _wall_clock(None, "ns", raw, zone) == expected_wall
+
+
+def test_an_epoch_that_wraps_onto_the_int64_null_is_rejected() -> None:
+    spec = B.Boundary(
+        {"t": B.VType("datetime", "ns", None)},
+        [
+            B.BoundaryOutput(
+                "u",
+                "t",
+                (
+                    {
+                        "op": "replace_time_zone",
+                        "time_zone": "Etc/GMT-9",  # fixed UTC+9
+                        "ambiguous": "raise",
+                        "non_existent": "raise",
+                    },
+                ),
+                B.VType("datetime", "ns", "Etc/GMT-9"),
+            )
+        ],
+    )
+    nine_hours = 9 * 3600 * 10**9
+    ok = spec.run({"t": np.array([B.INT_NULL, 0], dtype=np.int64)})
+    assert ok["u"].tolist() == [B.INT_NULL, -nine_hours]  # null stays null
+    with pytest.raises(B.BoundaryInputError, match="int64 null"):
+        spec.run({"t": np.array([B.INT_NULL + nine_hours], dtype=np.int64)})
+
+
+@pytest.mark.parametrize("zone", ["America/Los_Angeles", "Australia/Sydney", "Europe/Berlin"])
+def test_time_zone_rules_stop_after_2099_like_chrono_tz(zone: str) -> None:
+    instants = [
+        dt.datetime(y, m, 1, 12) for y in (2098, 2099, 2100, 2101, 2262) for m in (1, 4, 7, 10)
+    ]
+    utc = pl.Series(instants).dt.replace_time_zone("UTC").dt.cast_time_unit("us")
+    raw = utc.to_physical().to_list()
+    local = utc.dt.convert_time_zone(zone)
+    vtype = B.VType("datetime", "us", zone)
+    assert [B._field(v, vtype, "hour") for v in raw] == local.dt.hour().to_list()
+    walls = local.dt.replace_time_zone(None)
+    assert _wall_clock(None, "us", raw, zone) == walls.to_physical().to_list()
+    relocalised = walls.dt.replace_time_zone(zone, ambiguous="earliest", non_existent="null")
+    assert _wall_clock(zone, "us", walls.to_physical().to_list(), None) == (
+        relocalised.to_physical().to_list()
+    )
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_strict_strptime_raises_on_an_ambiguous_wall_time_mapped_to_null(strict: bool) -> None:
+    fmt, zone, value = "%Y-%m-%d %H:%M:%S", "America/New_York", "2020-11-01 01:30:00"
+    op = {
+        "op": "strptime", "format": fmt, "to": "datetime", "unit": "us", "time_zone": zone,
+        "strict": strict, "ambiguous": "null",
+    }  # fmt: skip
+    dtype = pl.Datetime("us", zone)
+    if strict:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            pl.Series([value]).str.strptime(dtype, fmt, strict=True, ambiguous="null")
+        with pytest.raises(B.BoundaryInputError, match="ambiguous"):
+            B._strptime(op, [value])
+    else:
+        expected = pl.Series([value]).str.strptime(dtype, fmt, strict=False, ambiguous="null")
+        assert B._strptime(op, [value]) == expected.to_physical().to_list() == [None]
+    assert B._strptime(op, [None]) == [None]  # a null input is not an error
 
 
 # ============================================================================ spec
@@ -274,6 +416,41 @@ def test_malformed_specs_are_rejected(mutate: Any) -> None:
     data = json.loads(_spec().to_json())
     mutate(data)
     with pytest.raises(B.BoundaryError):
+        B.Boundary.from_dict(data)
+
+
+STRICTNESS = {
+    "duplicate_input": lambda d: d["inputs"].append(dict(d["inputs"][0])),
+    "empty_input_name": lambda d: d["inputs"][0].update(name=""),
+    "empty_output_name": lambda d: d["outputs"][0].update(name=""),
+    "empty_source": lambda d: d["outputs"][0].update(source=""),
+    "unit_on_string_input": lambda d: d["inputs"][0].update(unit="us"),
+    "zone_on_string_output": lambda d: d["outputs"][0].update(time_zone=None),
+    "datetime_without_unit": lambda d: d["inputs"][1].pop("unit"),
+    "empty_convert_zone": lambda d: d["outputs"][1]["ops"].insert(
+        1, {"op": "convert_time_zone", "time_zone": ""}
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(STRICTNESS))
+def test_parser_and_json_schema_both_reject_loose_specs(case: str) -> None:
+    data = json.loads(_spec().to_json())
+    STRICTNESS[case](data)
+    with pytest.raises(B.BoundaryError):
+        B.Boundary.from_dict(data)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.Draft202012Validator(B.BOUNDARY_JSON_SCHEMA_V1).validate(data)
+
+
+def test_parser_rejects_what_json_schema_cannot_express() -> None:
+    data = json.loads(_spec().to_json())
+    data["inputs"].append({"name": "s", "type": "int"})  # a name declared twice
+    with pytest.raises(B.BoundaryError, match="declared twice"):
+        B.Boundary.from_dict(data)
+    data = json.loads(_spec().to_json())
+    data["int_null"] = float(-(2**63))  # JSON Schema: -9223372036854775808.0 == const
+    with pytest.raises(B.BoundaryError, match="null encodings"):
         B.Boundary.from_dict(data)
 
 
@@ -472,6 +649,47 @@ def test_time_zones_and_locale_dates_lift_and_verify() -> None:
     assert len(model.boundary.outputs) == 4
 
 
+class ZoneRoundTrips:
+    @staticmethod
+    def feats(d: Any) -> Any:
+        return d.select(
+            sydney=pl.col("t")
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone("Australia/Sydney")
+            .dt.hour(),
+            berlin=pl.col("t")
+            .dt.replace_time_zone("UTC")
+            .dt.replace_time_zone(None)
+            .dt.replace_time_zone("Europe/Berlin", ambiguous="earliest", non_existent="null")
+            .dt.hour(),
+            york=pl.col("u")
+            .dt.replace_time_zone(None)
+            .dt.replace_time_zone("America/New_York", ambiguous="latest", non_existent="null")
+            .dt.epoch("s"),
+            utc_utc=pl.col("u")
+            .dt.convert_time_zone("UTC")
+            .dt.convert_time_zone("Asia/Kolkata")
+            .dt.minute(),
+        )
+
+
+def test_naive_utc_round_trips_keep_the_ingress_chain() -> None:
+    base = dt.datetime(2020, 1, 1)
+    ts = [base + dt.timedelta(minutes=int(m)) for m in RNG.integers(0, 525_600, N)]
+    df = pl.DataFrame({"t": ts}).with_columns(u=pl.col("t").dt.replace_time_zone("UTC"))
+    pipe = Pipeline([("f", FunctionTransformer(ZoneRoundTrips.feats))]).fit(df)
+    model = skiln.export(pipe, df, target="onnx-boundary")
+    assert model.parity_report is not None and model.parity_report["passed"]
+    ops = [[op["op"] for op in o.ops] for o in model.boundary.outputs]
+    assert ["replace_time_zone", "convert_time_zone", "field"] in ops
+    assert ["replace_time_zone", "replace_time_zone", "replace_time_zone", "field"] in ops
+    probe = pl.DataFrame(
+        {"t": [dt.datetime(2020, 10, 25, 2, 30), dt.datetime(2020, 3, 29, 2, 30), None]}
+    ).with_columns(u=pl.col("t").dt.replace_time_zone("UTC"))
+    expected = pipe.transform(probe).to_numpy().astype(float)
+    assert_close(model.transform(probe), expected)
+
+
 def test_strict_strptime_raises_on_rows_polars_rejects() -> None:
     def parse(d: Any) -> Any:
         return d.select(y=pl.col("d").str.strptime(pl.Date, "%d.%m.%Y").dt.year())
@@ -505,6 +723,73 @@ def test_ops_onnx_already_handles_stay_in_the_graph() -> None:
     ).fit(df, RNG.integers(0, 2, N))
     model = skiln.export(pipe, df, target="onnx-boundary")
     assert model.boundary is None and "boundary" not in model.manifest.metadata
+
+
+class Lower:
+    @staticmethod
+    def city(d: Any) -> Any:
+        return d.with_columns(city=pl.col("city").str.strip_chars().str.to_lowercase())
+
+    @staticmethod
+    def flags(d: Any) -> Any:
+        low = pl.col("city").str.to_lowercase()
+        return d.select(
+            eq=(low == "οδος").fill_null(False),
+            isin=low.is_in(["οδος", "\u1c8a"]).fill_null(False),
+            code=low.replace_strict(["οδος", "\u1c8a", "a"], [1, 2, 3], default=0),
+        )
+
+
+def _lower_encoder(cities: list[str | None], encoder: Any) -> tuple[Pipeline, pl.DataFrame]:
+    df = pl.DataFrame({"city": cities})
+    pipe = Pipeline(
+        [
+            ("f", FunctionTransformer(Lower.city)),
+            ("ct", ColumnTransformer([("enc", encoder, ["city"])])),
+        ]
+    ).fit(df)
+    return pipe, df
+
+
+UNICODE_CITIES = ["ΟΔΟΣ", " οδος", "Οδος ", "\u1c89", "\u1c8a", "ǅ", "abc", None, "ΑΣ Α"]
+
+
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+        OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1),
+    ],
+)
+def test_case_folded_unicode_vocabularies_are_lifted_to_the_boundary(encoder: Any) -> None:
+    pipe, df = _lower_encoder(UNICODE_CITIES * 4, encoder)
+    model = skiln.export(pipe, df, target="onnx-boundary")
+    assert [o.ops for o in model.boundary.outputs] == [
+        ({"op": "strip_chars", "side": "both", "characters": None}, {"op": "to_lowercase"})
+    ]
+    probe = pl.DataFrame({"city": ["ΟΔΟΣ", "ΟΔΟΣ ΑΣ", "\u1c89", "Οδοσ", "ǅ", None, "xyz"]})
+    assert_close(model.transform(probe), pipe.transform(probe), exact=True)
+
+
+def test_more_than_512_folded_categories_are_lifted_to_the_boundary() -> None:
+    cities = [f"City{i:03d}" for i in range(600)]
+    pipe, df = _lower_encoder(cities, OneHotEncoder(handle_unknown="ignore"))
+    assert not skiln.check(pipe, df, target="onnx-strict", verify="none").ok
+    model = skiln.export(pipe, df, target="onnx-boundary")
+    assert len(model.boundary.outputs) == 1
+    probe = pl.DataFrame({"city": [" CITY599 ", "city000", "nope", None]})
+    assert_close(model.transform(probe), pipe.transform(probe).toarray(), exact=True)
+
+
+def test_polars_vocabulary_ops_on_unicode_case_folds_are_lifted() -> None:
+    df = pl.DataFrame({"city": UNICODE_CITIES * 4})
+    pipe = Pipeline([("f", FunctionTransformer(Lower.flags))]).fit(df)
+    model = skiln.export(pipe, df, target="onnx-boundary")
+    assert model.parity_report is not None and model.parity_report["passed"]
+    probe = pl.DataFrame({"city": ["ΟΔΟΣ", "\u1c89", "Οδοσ", "A", None]})
+    expected = pipe.transform(probe).to_numpy().astype(float)
+    assert_close(model.transform(probe), expected, exact=True)
+    assert expected[:, 0].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0]
 
 
 def test_a_normalisation_reaching_a_non_vocabulary_step_is_lifted() -> None:
@@ -701,6 +986,27 @@ def test_invalid_boundary_json_with_a_matching_hash_is_rejected(
     }
     (bundle / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(BundleIntegrityError, match=r"invalid boundary\.json"):
+        skiln.load(bundle)
+
+
+def test_boundary_output_named_like_an_input_column_is_rejected(
+    boundary_bundle: Path, tmp_path: Path
+) -> None:
+    import hashlib
+
+    bundle = _copy(boundary_bundle, tmp_path / "c")
+    spec = json.loads((bundle / "boundary.json").read_text())
+    spec["outputs"][0]["name"] = "x"  # a raw numeric input column of the manifest
+    data = json.dumps(spec).encode()
+    (bundle / "boundary.json").write_bytes(data)
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    assert "x" in [c["name"] for c in manifest["input_schema"]["columns"]]
+    manifest["artifacts"]["boundary"] |= {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BundleIntegrityError, match="collide with manifest input columns"):
         skiln.load(bundle)
 
 

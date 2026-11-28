@@ -346,6 +346,69 @@ _ARTIFACT = {
     },
 }
 
+
+def _closed(required: dict[str, Any], **optional: Any) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(required),
+        "properties": {**required, **optional},
+    }
+
+
+_NAME = {"type": "string", "minLength": 1}
+_COUNT = {"type": "integer", "minimum": 0}
+_SPLIT_SCHEMA = _closed(
+    {
+        "kind": {"enum": ["dataframe", "ndarray"]},
+        "columns": {
+            "type": "array",
+            "items": _closed(
+                {"name": _NAME, "dtype": {"enum": list(_DTYPES)}, "nullable": {"type": "boolean"}},
+                temporal={"type": "string", "pattern": TEMPORAL_PATTERN},
+            ),
+        },
+    }
+)
+_SPLIT = _closed(
+    {
+        "cut": _COUNT,
+        "path": {"type": "array", "items": _NAME},
+        "suffix_target": {"const": "onnx-strict"},
+        "input_schema": {"oneOf": [_SPLIT_SCHEMA, {"type": "null"}]},
+        "handoff_kind": {"enum": ["raw", "ndarray", "sparse", "pandas", "polars"]},
+        "handoff_schema": _SPLIT_SCHEMA,
+        "output_schema": _closed(
+            {
+                "names": {"type": "array", "minItems": 1, "items": _NAME},
+                "dtype": {"enum": list(_DTYPES)},
+                "shape": {"type": "array", "items": _DIM},
+            }
+        ),
+        "prefix_steps": {
+            "type": "array",
+            "items": _closed(
+                {"name": {"type": "string"}, "type": _NAME, "reason": {"type": "string"}}
+            ),
+        },
+        "suffix_steps": {
+            "type": "array",
+            "items": _closed({"name": {"type": "string"}, "type": _NAME}),
+        },
+        "onnx": _closed({"nodes": _COUNT, "bytes": _COUNT}),
+        "scorecard": _closed(
+            {
+                "steps_total": {"type": "integer", "minimum": 1},
+                "steps_onnx": _COUNT,
+                "steps_python": _COUNT,
+                "onnx_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+            }
+        ),
+    }
+)
+"""``metadata.split`` (split-auto): the handoff contract ``skiln.backend.partitioner``
+writes."""
+
 MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/skiln/skiln/schemas/manifest-1.0.json",
@@ -456,21 +519,7 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                         },
                     },
                 },
-                SPLIT_KEY: {
-                    "type": "object",
-                    "required": ["prefix_steps", "suffix_steps", "handoff_schema"],
-                    "properties": {
-                        "prefix_steps": {
-                            "type": "array",
-                            "items": {"type": "object", "required": ["name", "type", "reason"]},
-                        },
-                        "suffix_steps": {
-                            "type": "array",
-                            "items": {"type": "object", "required": ["name", "type"]},
-                        },
-                        "handoff_schema": {"type": "object"},
-                    },
-                },
+                SPLIT_KEY: _SPLIT,
             },
         },
     },

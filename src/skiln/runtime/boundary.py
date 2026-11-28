@@ -148,10 +148,21 @@ def is_literal_pattern(pattern: str) -> bool:
     return not any(c in _REGEX_META for c in pattern)
 
 
+_DIGITS_16 = "".join(
+    f"{chr(lo)}-{chr(lo + n - 1)}"
+    for lo, n in (
+        (0x10D40, 10), (0x116D0, 20), (0x11BF0, 10), (0x16130, 10), (0x16D70, 10),
+        (0x1CCF0, 10), (0x1E5F1, 10),
+    )
+)  # fmt: skip
+"""Unicode 16 ``Nd`` digits that Python 3.11-3.13 (Unicode 14-15.1) ``\\d`` misses."""
 _ESCAPED_CONTROL = {"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v", "a": "\a"}
 _HEX = re.compile(r"[0-9A-Fa-f]{2}")
 _HEX_BRACED = re.compile(r"\{([0-9A-Fa-f]{1,6})\}")
-_REPEAT = re.compile(r"\{(\d+)(,(\d*))?\}")
+_REPEAT = re.compile(r"\{([0-9]+)(,([0-9]*))?\}")
+MAX_REPEAT = 1000
+"""Larger counts can exceed Rust ``regex``'s compiled-size limit (Polars then rejects the
+pattern) and make an untrusted ``boundary.json`` expensive to run."""
 
 
 def _unsupported_regex(pattern: str, what: str) -> BoundaryError:
@@ -199,6 +210,8 @@ def translate_regex(pattern: str) -> str:
                 m = _REPEAT.match(pattern, i)
                 if m is None:
                     raise _unsupported_regex(pattern, "a '{' that is not {n}, {n,} or {n,m}")
+                if any(int(g) > MAX_REPEAT for g in (m[1], m[3]) if g):
+                    raise _unsupported_regex(pattern, f"a repeat count above {MAX_REPEAT}")
                 out.append(m[0])
                 i = m.end()
             else:
@@ -251,8 +264,9 @@ def _escape(pattern: str, i: int, *, in_class: bool) -> tuple[str, int]:
         if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
             raise _unsupported_regex(pattern, "an invalid code point escape")
         return re.escape(chr(code)), m.end()
-    if c in "dD":  # Unicode decimal digits (category Nd) in both engines
-        return f"\\{c}", i + 2
+    if c == "d" or (c == "D" and not in_class):  # Unicode decimal digits (category Nd)
+        body = "\\d" + _DIGITS_16
+        return (body if in_class else f"[{'^' if c == 'D' else ''}{body}]"), i + 2
     if c == "s":
         body = "".join(re.escape(ch) for ch in WHITESPACE)
         return (body if in_class else f"[{body}]"), i + 2
@@ -425,20 +439,20 @@ def _zone(name: str) -> _dt.tzinfo:
         raise BoundaryError(f"unknown time zone {name!r}") from exc
 
 
-_EPOCH = _dt.datetime(1970, 1, 1)
 _EPOCH_UTC = _dt.datetime(1970, 1, 1, tzinfo=_dt.UTC)
+_TZ_RULES_END = 4_102_444_800 - 1
+"""Last second of 2099 (UTC). chrono-tz (Polars) stores each zone's transitions up to
+2099 and keeps the last offset forever after; Python's zoneinfo applies DST rules on."""
+_TZ_RULES_START = -62_135_596_800 + 86_400
+"""0001-01-02 UTC: every zone is on a fixed (LMT) offset well before this."""
 
 
 def _offset_at(utc_seconds: int, zone: str | None) -> int:
-    """UTC offset (seconds) of ``zone`` at an instant."""
+    """UTC offset (seconds) of ``zone`` at an instant, as chrono-tz reports it."""
     if zone in (None, "UTC"):
         return 0
-    try:
-        local = (_EPOCH_UTC + _dt.timedelta(seconds=utc_seconds)).astimezone(_zone(zone))
-    except OverflowError:
-        raise BoundaryInputError(
-            f"time zone {zone!r} conversions need years 1-9999 (epoch second {utc_seconds})"
-        ) from None
+    clamped = min(max(utc_seconds, _TZ_RULES_START), _TZ_RULES_END)
+    local = (_EPOCH_UTC + _dt.timedelta(seconds=clamped)).astimezone(_zone(zone))
     offset = local.utcoffset()
     assert offset is not None
     return int(offset.total_seconds())
@@ -448,25 +462,17 @@ def _localize(wall_seconds: int, zone: str, ambiguous: str, non_existent: str) -
     """UTC seconds of a wall-clock time in ``zone`` (Polars ``replace_time_zone``)."""
     if zone == "UTC":
         return wall_seconds
-    try:
-        naive = _EPOCH + _dt.timedelta(seconds=wall_seconds)
-    except OverflowError:
-        raise BoundaryInputError(
-            f"time zone {zone!r} conversions need years 1-9999 (wall second {wall_seconds})"
-        ) from None
-    tz = _zone(zone)
-    found = set()
-    for fold in (0, 1):
-        offset = naive.replace(tzinfo=tz, fold=fold).utcoffset()
-        assert offset is not None
-        utc = wall_seconds - int(offset.total_seconds())
-        if _offset_at(utc, zone) == int(offset.total_seconds()):
-            found.add(utc)
-    candidates = sorted(found)
+    # a wall time maps to UTC through an offset in force a day before or after it
+    offsets = {_offset_at(wall_seconds + d, zone) for d in (-86_400, 86_400)}
+    candidates = sorted(
+        wall_seconds - o for o in offsets if _offset_at(wall_seconds - o, zone) == o
+    )
     if not candidates:
         if non_existent == "null":
             return None
-        raise BoundaryInputError(f"datetime {naive} is non-existent in time zone {zone!r}")
+        raise BoundaryInputError(
+            f"datetime {_wall(wall_seconds)} is non-existent in time zone {zone!r}"
+        )
     if len(candidates) == 1:
         return candidates[0]
     if ambiguous == "earliest":
@@ -475,7 +481,14 @@ def _localize(wall_seconds: int, zone: str, ambiguous: str, non_existent: str) -
         return candidates[-1]
     if ambiguous == "null":
         return None
-    raise BoundaryInputError(f"datetime {naive} is ambiguous in time zone {zone!r}")
+    raise BoundaryInputError(f"datetime {_wall(wall_seconds)} is ambiguous in time zone {zone!r}")
+
+
+def _wall(seconds: int) -> str:
+    try:
+        return str(_dt.datetime(1970, 1, 1) + _dt.timedelta(seconds=seconds))
+    except OverflowError:
+        return f"(epoch second {seconds})"
 
 
 # ============================================================================ strptime
@@ -712,7 +725,10 @@ def _fast_len(fmt: str) -> int | None:
             continue
         spec = chr(raw[i + 1]) if i + 1 < len(raw) else ""
         if spec in ("9", "6", "3"):
-            return n + int(spec)  # the format is not read past %Nf
+            if raw[i + 2 : i + 3] != b"f":
+                return None
+            n, i = n + int(spec), i + 3
+            continue
         if spec not in widths:
             return None
         n, i = n + widths[spec], i + 2
@@ -747,7 +763,7 @@ def _fast_strptime(s: str, fmt: str) -> tuple[int, int] | None:
             offset, i = offset + 1, i + 1
             continue
         spec = chr(f[i + 1])
-        i += 2
+        i += 3 if spec in "963" else 2  # %9f / %6f / %3f
         if spec == "y":
             b0, b1 = val[offset : offset + 1], val[offset + 1 : offset + 2]
             if b0.isdigit():
@@ -785,9 +801,8 @@ def _fast_strptime(s: str, fmt: str) -> tuple[int, int] | None:
             minute = v
         elif spec == "S":
             second = v
-        else:  # %9f / %6f / %3f end the fast path
+        else:  # %9f / %6f / %3f
             nano = v * 10 ** (9 - size)
-            break
     if offset != len(val):
         return None
     if not (_MIN_YEAR <= year <= _MAX_YEAR and 1 <= month <= 12):
@@ -1007,14 +1022,18 @@ class Boundary:
         expected = {"boundary_version", "string_null", "int_null", "inputs", "outputs"}
         if set(data) != expected:
             raise BoundaryError(f"boundary spec must have exactly the keys {sorted(expected)}")
-        if data["string_null"] != STRING_NULL or data["int_null"] != INT_NULL:
+        if data["string_null"] != STRING_NULL or type(data["int_null"]) is not int:
+            raise BoundaryError("boundary null encodings do not match this skiln")
+        if data["int_null"] != INT_NULL:
             raise BoundaryError("boundary null encodings do not match this skiln")
         if not isinstance(data["inputs"], list) or not isinstance(data["outputs"], list):
             raise BoundaryError("boundary inputs and outputs must be arrays")
         inputs: dict[str, VType] = {}
         for raw in data["inputs"]:
-            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
-                raise BoundaryError("each boundary input needs a string name")
+            if not isinstance(raw, dict) or not _name(raw.get("name")):
+                raise BoundaryError("each boundary input needs a non-empty string name")
+            if raw["name"] in inputs:
+                raise BoundaryError(f"boundary input {raw['name']!r} is declared twice")
             inputs[raw["name"]] = _vtype({k: v for k, v in raw.items() if k != "name"})
         outputs = []
         for raw in data["outputs"]:
@@ -1023,8 +1042,8 @@ class Boundary:
             fixed = {"name", "source", "ops"}
             if not fixed <= set(raw):
                 raise BoundaryError(f"boundary outputs need {sorted(fixed)}")
-            if not isinstance(raw["name"], str) or not isinstance(raw["source"], str):
-                raise BoundaryError("boundary output name and source must be strings")
+            if not _name(raw["name"]) or not _name(raw["source"]):
+                raise BoundaryError("boundary output name and source must be non-empty strings")
             if not isinstance(raw["ops"], list) or not all(isinstance(o, dict) for o in raw["ops"]):
                 raise BoundaryError("boundary output ops must be an array of objects")
             vtype = _vtype({k: v for k, v in raw.items() if k not in fixed})
@@ -1062,6 +1081,10 @@ class Boundary:
         return out
 
 
+def _name(v: Any) -> bool:
+    return isinstance(v, str) and v != ""
+
+
 def _vtype(raw: dict[str, Any]) -> VType:
     kind = raw.get("type")
     if kind not in _TYPES:
@@ -1094,6 +1117,11 @@ def _to_graph(values: list[Any], vtype: VType, name: str) -> np.ndarray[Any, Any
         out = np.empty(len(values), dtype=object)
         out[:] = [STRING_NULL if v is None else v for v in values]
         return out
+    if INT_NULL in values:
+        raise BoundaryInputError(
+            f"boundary output {name!r} produced a value equal to skiln's int64 null "
+            f"{INT_NULL} (an epoch that wrapped around int64)"
+        )
     return np.array([INT_NULL if v is None else v for v in values], dtype=np.int64)
 
 
@@ -1157,6 +1185,11 @@ def _strptime(op: Mapping[str, Any], values: list[Any]) -> list[Any]:
             seconds = days * 86_400 + nanos // 10**9
             utc = _localize(seconds, zone, op["ambiguous"], "raise")
             if utc is None:
+                if op["strict"]:  # Polars: strict=True turns the null into an error
+                    raise BoundaryInputError(
+                        f"string {s!r} is an ambiguous wall time in time zone {zone!r} "
+                        "(ambiguous='null' with strict=True)"
+                    )
                 out.append(None)
                 continue
             days, nanos = 0, (utc * 10**9) + nanos % 10**9
@@ -1198,7 +1231,7 @@ def _replace_time_zone(op: Mapping[str, Any], vtype: VType, values: list[Any]) -
         utc = (
             wall if target is None else _localize(wall, target, op["ambiguous"], op["non_existent"])
         )
-        out.append(None if utc is None else utc * per + ticks)
+        out.append(None if utc is None else _wrap64(utc * per + ticks))  # as Polars
     return out
 
 
@@ -1222,6 +1255,11 @@ _TYPE_PROPS = {
     "type": {"enum": list(_TYPES)},
     "unit": {"enum": list(UNITS_PER_SECOND)},
     "time_zone": _TZ,
+}
+_UNIT_AND_ZONE_ONLY_ON_DATETIME = {
+    "if": {"properties": {"type": {"const": "datetime"}}},
+    "then": {"required": ["unit", "time_zone"]},
+    "else": {"not": {"anyOf": [{"required": ["unit"]}, {"required": ["time_zone"]}]}},
 }
 
 
@@ -1249,12 +1287,16 @@ BOUNDARY_JSON_SCHEMA_V1: dict[str, Any] = {
         "string_null": {"const": STRING_NULL},
         "int_null": {"const": INT_NULL},
         "inputs": {
+            # unique names cannot be expressed (uniqueItems compares whole objects): the
+            # parser enforces them
             "type": "array",
+            "uniqueItems": True,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["name", "type"],
                 "properties": {"name": {"type": "string", "minLength": 1}, **_TYPE_PROPS},
+                **_UNIT_AND_ZONE_ONLY_ON_DATETIME,
             },
         },
         "outputs": {
@@ -1263,6 +1305,7 @@ BOUNDARY_JSON_SCHEMA_V1: dict[str, Any] = {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["name", "source", "type", "ops"],
+                **_UNIT_AND_ZONE_ONLY_ON_DATETIME,
                 "properties": {
                     "name": {"type": "string", "minLength": 1},
                     "source": {"type": "string", "minLength": 1},
@@ -1309,7 +1352,10 @@ BOUNDARY_JSON_SCHEMA_V1: dict[str, Any] = {
                                     ambiguous={"enum": list(AMBIGUOUS)},
                                     non_existent={"enum": list(NON_EXISTENT)},
                                 ),
-                                _op("convert_time_zone", time_zone={"type": "string"}),
+                                _op(
+                                    "convert_time_zone",
+                                    time_zone={"type": "string", "minLength": 1},
+                                ),
                                 _op("field", field={"enum": list(FIELDS)}),
                                 _op("date"),
                             ]

@@ -171,6 +171,62 @@ def test_export_writes_a_bundle_or_reports_why_not(
     assert not (files["tmp"] / "nope").exists()
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def test_json_output_is_strict_with_non_finite_numbers(capsys: pytest.CaptureFixture[str]) -> None:
+    import argparse
+
+    from skiln.cli import _emit
+    from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, PortabilityReport, Severity
+
+    diag = Diagnostic(
+        DiagnosticCode.PARITY_FAILURE,
+        Severity.ERROR,
+        "outputs differ",
+        counterexample={"row": {"x": float("nan"), "y": np.float64("-inf")}, "err": np.inf},
+    )
+    report = PortabilityReport("onnx-strict", (diag,), details={"scores": [1.5, float("inf")]})
+    data = report.to_dict()
+    json.dumps(data, allow_nan=False)  # already strict JSON data
+    assert data["diagnostics"][0]["counterexample"] == {
+        "row": {"x": "nan", "y": "-inf"}, "err": "inf",
+    }  # fmt: skip
+    assert data["details"] == {"scores": [1.5, "inf"]}
+    _emit(argparse.Namespace(json=True), {"report": data, "raw": float("nan")}, "")
+    payload = json.loads(capsys.readouterr().out, parse_constant=_reject_constant)
+    assert payload["raw"] == "nan" and payload["report"]["details"]["scores"][1] == "inf"
+
+
+def _garbage(tmp: Path, name: str) -> Path:
+    path = tmp / name
+    path.write_bytes(b"\x80\x04not a real file\x00\xff" * 3)
+    return path
+
+
+@pytest.mark.parametrize("name", ["bad.pkl", "bad.joblib"])
+def test_corrupt_model_files_are_bad_input_not_tracebacks(
+    files: dict[str, Path], tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = _garbage(tmp_path, name)
+    assert main(["check", str(model), "--sample", str(files["sample_parquet"])]) == 2
+    assert "cannot read model file" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["bad.parquet", "bad.npy", "bad.npz", "bad.pkl"])
+def test_corrupt_sample_files_are_bad_input_not_tracebacks(
+    files: dict[str, Path], tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sample = _garbage(tmp_path, name)
+    assert main(["check", str(files["ridge"]), "--sample", str(sample)]) == 2
+    assert "cannot read sample file" in capsys.readouterr().err
+    two = tmp_path / "two.npz"
+    np.savez(two, a=np.zeros(2), b=np.ones(2))
+    assert main(["check", str(files["ridge"]), "--sample", str(two)]) == 2
+    assert "exactly one array, found ['a', 'b']" in capsys.readouterr().err
+
+
 # ============================================================================ inspect
 
 
@@ -189,6 +245,23 @@ def test_inspect_summarises_boundary_and_split_bundles(
     assert summary["split"]["scorecard"]["steps_onnx"] == 2
     assert summary["onnx"]["nodes"] == summary["manifest"]["metadata"]["onnx_nodes"]
     assert summary["parity"]["passed"] and summary["integrity"]["ok"]
+
+
+def test_inspect_json_reports_a_corrupt_bundle_as_json(
+    files: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = tmp_path / "t"
+    bundle.mkdir()
+    for f in files["strict_bundle"].iterdir():
+        (bundle / f.name).write_bytes(f.read_bytes())
+    (bundle / "model.onnx").write_bytes(b"tampered")
+    assert main(["inspect", str(bundle), "--json"]) == 1
+    out = capsys.readouterr()
+    payload = json.loads(out.out)
+    assert payload["ok"] is False and "does not match manifest" in payload["error"]
+    assert out.err == ""
+    assert main(["inspect", str(bundle)]) == 1
+    assert "does not match manifest" in capsys.readouterr().err
 
 
 # ============================================================================ verify
@@ -291,6 +364,33 @@ def test_verify_fails_when_the_runner_disagrees_or_crashes(
     assert main(args) == 1
     assert "runner exited 1: runner exploded" in capsys.readouterr().out
     assert main(["verify", str(files["strict_bundle"]), "--runner", str(bad)]) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Path(args.output).write_bytes(b'not an npz')",
+        "np.savez(args.output, prediction=np.array([{'a': 1}] * 3, dtype=object))",
+    ],
+)
+def test_verify_fails_cleanly_on_an_unreadable_runner_output(
+    files: dict[str, Path], tmp_path: Path, body: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = tmp_path / "runner"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import argparse\nfrom pathlib import Path\nimport numpy as np\n"
+        "p = argparse.ArgumentParser()\n"
+        "for a in ('--bundle', '--input', '--output'):\n    p.add_argument(a)\n"
+        f"args = p.parse_args()\n{body}\n"
+    )
+    runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
+    args = ["verify", str(files["strict_bundle"]), "--sample", str(files["sample_parquet"]),
+            "--runner", str(runner), "--json"]  # fmt: skip
+    assert main(args) == 1
+    checks = {c["name"]: c for c in _json(capsys)["checks"]}
+    assert not checks["runner_parity"]["ok"]
+    assert "cannot read the runner's output.npz" in checks["runner_parity"]["detail"]
 
 
 # ============================================================================ isolation

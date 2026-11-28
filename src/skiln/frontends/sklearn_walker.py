@@ -24,7 +24,12 @@ from skiln.frontends.frame import (
     Unsupported,
     label_head,
 )
-from skiln.frontends.polars_reader import compile_polars_step, fold_match, is_polars_candidate
+from skiln.frontends.polars_reader import (
+    compile_polars_step,
+    fold_exceeds_onnx,
+    fold_match,
+    is_polars_candidate,
+)
 from skiln.frontends.skrub_walker import compile_skrub, is_skrub
 from skiln.frontends.trees import TREE_MODELS, compile_gbdt, compile_tree_model, is_gbdt
 from skiln.ir.diagnostics import DiagnosticCode
@@ -418,7 +423,7 @@ def _simple_imputer(est: Any, frame: Frame, ctx: Context) -> Frame:
     keep = (
         np.ones(len(stats), dtype=bool)
         if est.keep_empty_features
-        else np.array([not (s is None or _is_nan(s)) for s in stats], dtype=bool)
+        else np.array([not _is_nan(s) for s in stats], dtype=bool)  # sklearn: NaN only
     )
     idx = np.flatnonzero(keep)
     names = [frame.names[i] for i in idx]
@@ -528,7 +533,9 @@ def _encode_lookup(
     """``values[k]`` where ``column == keys[k]`` (NaN matches a NaN key), else ``default``.
 
     A Polars-normalised string column (``meta.fold``) is matched with one
-    ``RegexFullMatch`` per category instead (the normalised string never exists).
+    ``RegexFullMatch`` per category instead (the normalised string never exists), or, with
+    ``target="onnx-boundary"`` when that cannot be exact (``fold_exceeds_onnx``), computed
+    at the boundary and looked up like any string column.
     """
     g = ctx.graph
     if meta is not None and meta.temporal:
@@ -537,6 +544,15 @@ def _encode_lookup(
             "extract calendar fields first (Polars .dt.hour(), ...)",
             DiagnosticCode.SCHEMA_ERROR,
         )
+    if (
+        meta is not None
+        and meta.fold is not None
+        and ctx.boundary is not None
+        and meta.ingress is not None
+        and fold_exceeds_onnx(meta.fold, [str(k) for k in keys])
+    ):
+        lifted, _ = ctx.boundary.lift(meta.ingress, g.provenance)
+        column, meta = g.op("Unsqueeze", lifted, axes=[1]), None
     if meta is not None and meta.fold is not None:
         source = g.op("Squeeze", column, axes=[1])
         matches = fold_match(ctx, source, meta.fold, [str(k) for k in keys])

@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from skiln.ir.types import Precision, Provenance, TargetTier
+
+
+def json_safe(x: Any) -> Any:
+    """``x`` as strict JSON data: a non-finite float becomes its repr (``"nan"``, ``"inf"``,
+    ``"-inf"``, as in the parity report) and any other non-JSON value its repr."""
+    if isinstance(x, dict):
+        return {k if isinstance(k, str) else repr(k): json_safe(v) for k, v in x.items()}
+    if isinstance(x, list | tuple):
+        return [json_safe(v) for v in x]
+    if isinstance(x, float):  # numpy float64 too
+        return float(x) if math.isfinite(x) else repr(float(x))
+    if x is None or isinstance(x, str | bool | int):
+        return x
+    return repr(x)
 
 
 class Severity(StrEnum):
@@ -57,7 +72,7 @@ class Diagnostic:
                 "expr_desc": self.provenance.expr_desc,
             },
             "fix_hint": self.fix_hint,
-            "counterexample": json.loads(json.dumps(self.counterexample, default=repr)),
+            "counterexample": json_safe(self.counterexample),
         }
 
     def format(self) -> str:
@@ -119,7 +134,7 @@ class PortabilityReport:
             "errors": len(self.errors),
             "warnings": len(self.warnings),
             "diagnostics": [d.to_dict() for d in self.diagnostics],
-            "details": json.loads(json.dumps(self.details, default=repr)),
+            "details": json_safe(self.details),
         }
 
     @property

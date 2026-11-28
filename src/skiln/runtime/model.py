@@ -82,6 +82,10 @@ class PortableModel:
         self.providers = tuple(providers)
         self.boundary_json = boundary_json
         self.boundary: Any = None if boundary_json is None else _boundary(boundary_json, manifest)
+        if prefix is not None and manifest.target != "split-auto":
+            raise BundleIntegrityError(
+                f"only a split-auto bundle has a pickled prefix, not target={manifest.target!r}"
+            )
         self.prefix_bytes = prefix
         self.prefix: Any = None if prefix is None else _unpickle(prefix)
         self._session: Any = None
@@ -236,6 +240,11 @@ def _boundary(text: str, manifest: BundleManifest) -> Any:
         boundary = Boundary.from_json(text)
     except BoundaryError as exc:
         raise BundleIntegrityError(f"invalid boundary.json: {exc}") from exc
+    clash = sorted(set(boundary.output_names) & set(manifest.input_schema.names))
+    if clash:
+        raise BundleIntegrityError(
+            f"boundary.json outputs {clash} collide with manifest input columns of the same name"
+        )
     columns = {c.name: c for c in manifest.input_schema.columns}
     for name, vtype in boundary.inputs.items():
         col = columns.get(name)

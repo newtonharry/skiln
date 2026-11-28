@@ -381,6 +381,16 @@ def fold_pattern(fold: Fold, value: str, *, mode: str = "full") -> str | None:
     return f"{ws}{core}{ws}"
 
 
+def fold_exceeds_onnx(fold: Fold, values: Sequence[str]) -> bool:
+    """Whether ``fold_match`` cannot match ``values`` exactly: a vocabulary over
+    ``MAX_FOLD_VOCAB``, or a case change compared with non-ASCII values (Polars maps case
+    with Unicode 16 and a context-dependent final sigma; the patterns use Python's
+    per-character tables). ``onnx-boundary`` lifts such a fold instead."""
+    return len(values) > MAX_FOLD_VOCAB or (
+        fold.case is not None and not all(v.isascii() for v in values)
+    )
+
+
 def fold_match(
     ctx: Context, source: Value, fold: Fold, values: Sequence[str]
 ) -> list[Value | None]:
@@ -600,6 +610,18 @@ class _Reader:
             raise _ingress(what)
         return self.lift(c, None, c.dtype, what)
 
+    def unfold_for(self, c: PCol, values: Sequence[str], what: str) -> PCol:
+        """``c`` lifted to the boundary when its fold cannot be matched against ``values``
+        in ONNX (``fold_exceeds_onnx``) and a boundary can compute it; else ``c``."""
+        if (
+            c.fold is not None
+            and self.ctx.boundary is not None
+            and c.ingress is not None
+            and fold_exceeds_onnx(c.fold, values)
+        ):
+            return self.materialize(c, what)
+        return c
+
     def extend(self, c: PCol, op: dict[str, Any]) -> Ingress | None:
         """``c``'s ingress chain followed by ``op`` (an op ONNX also computes)."""
         return None if c.ingress is None else c.ingress.then(op)
@@ -815,6 +837,9 @@ class _Reader:
                     f"{column.dtype}"
                 )
             key = self.full(key)
+            if key.fold is not None:
+                values = [str(v) for v in column.to_list()]
+                key = self.unfold_for(key, values, "a lookup on a normalised string column")
             if key.fold is not None:
                 return self._fold_lookup(keys, table_keys)
             if k == "str":
@@ -1149,6 +1174,9 @@ class _Reader:
         if lit is None:
             what = "comparing a normalised string column with another column"
             return self._compare(op, self.materialize(a, what), self.materialize(b, what))
+        lifted = self.unfold_for(folded, [lit], "comparing a normalised string column")
+        if lifted.fold is None:
+            return self._compare(op, *((lifted, other) if a is folded else (other, lifted)))
         assert folded.fold is not None
         (match,) = fold_match(self.ctx, folded.value, folded.fold, [lit])
         hit = match if match is not None else g.op("Not", self.rows)
@@ -1436,6 +1464,8 @@ def _is_in_values(r: _Reader, x: PCol, items: list[Any], dtype: Any) -> PCol:
     k = kind(x.dtype)
     series = _pl().Series(items, dtype=x.dtype if k != "str" else _pl().String)
     if x.fold is not None:
+        x = r.unfold_for(x, [str(v) for v in items], "is_in on a normalised string column")
+    if x.fold is not None:
         matches = [
             m for m in fold_match(r.ctx, x.value, x.fold, [str(v) for v in items]) if m is not None
         ]
@@ -1571,6 +1601,9 @@ def _f_replace(strict: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], 
         if x.fold is not None and not strict:
             x = r.materialize(x, "replace (non-strict) on a normalised string column")
         if x.fold is not None:
+            what = "replace_strict on a normalised string column"
+            x = r.unfold_for(x, [str(v) for v in olds], what)
+        if x.fold is not None:
             assert x.fold is not None
             matches = fold_match(r.ctx, x.value, x.fold, [str(v) for v in olds])
             idx = g.op("Mul", g.op("Cast", r.rows, to="int64"), g.scalar(len(olds), DType.INT64))
@@ -1672,9 +1705,21 @@ def _f_date(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> 
 def _f_tz(convert: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
     def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
         x = args[0]
-        if not (_local(x.dtype) or _local(dtype)):
-            return replace(x, dtype=dtype)  # naive <-> UTC: the epoch is unchanged
         zone = getattr(dtype, "time_zone", None)
+        if not (_local(x.dtype) or _local(dtype)):
+            # naive <-> UTC: the epoch is unchanged; the ingress chain records the new zone
+            # so a later lifted op (convert_time_zone, a local field) types-checks
+            same: dict[str, Any] = (
+                {"op": "convert_time_zone", "time_zone": zone}
+                if convert
+                else {
+                    "op": "replace_time_zone",
+                    "time_zone": zone,
+                    "ambiguous": "raise",  # never consulted: UTC has no DST
+                    "non_existent": "raise",
+                }
+            )
+            return replace(x, dtype=dtype, ingress=r.extend(x, same))
         if convert:
             op: dict[str, Any] = {"op": "convert_time_zone", "time_zone": zone}
             what = f"dt.convert_time_zone({zone!r})"
