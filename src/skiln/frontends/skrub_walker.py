@@ -51,7 +51,16 @@ def is_skrub(est: Any) -> bool:
 
 
 def compile_skrub(est: Any, frame: Frame, ctx: Context) -> Frame:
+    from sklearn.exceptions import NotFittedError
+    from sklearn.utils.validation import check_is_fitted
+
     name = type(est).__name__
+    try:
+        check_is_fitted(est)
+    except NotFittedError as exc:
+        raise Unsupported(
+            f"skrub.{name} is not fitted", "fit the pipeline before exporting"
+        ) from exc
     if name == "TableVectorizer":
         return _table_vectorizer(est, frame, ctx)
     if name == "ApplyToCols":

@@ -29,12 +29,14 @@ XGBoost and LightGBM are read directly from the fitted booster (never through Tr
   objective's link (logit, log or identity; multi-class margins are stored as is). Early
   stopping keeps the trees up to ``best_iteration``. Multi-quantile ``reg:quantileerror``
   predictions are sorted per row, as XGBoost sorts them (no quantile crossing). Native
-  categorical splits, ``dart`` / ``gblinear`` boosters, multi-output trees and a non-NaN
-  ``missing`` are rejected.
-- **LightGBM** (``dump_model()``): ``x <= t`` (``BRANCH_LEQ``) on float64 X with float64
-  thresholds. ``missing_type`` is honoured per feature: ``NaN`` follows
-  ``default_left``; ``None`` sends NaN where 0 goes; ``Zero`` sends NaN and
-  ``|x| <= 1e-35`` to ``default_left`` (those values become NaN before the ensemble).
+  categorical splits, ``dart`` / ``gblinear`` boosters (and ``gbtree`` with dart dropout
+  parameters), multi-output trees and a non-NaN ``missing`` are rejected.
+- **LightGBM** (``dump_model()`` with the exact thresholds of ``model_to_string()``):
+  ``x <= t`` (``BRANCH_LEQ``) on float64 X with float64 thresholds. LightGBM reads
+  ``|x| <= 1e-35`` as 0.0, so thresholds within ``1e-35`` of zero move to just past it.
+  ``missing_type`` is honoured per feature: ``NaN`` follows ``default_left``; ``None``
+  sends NaN where 0 goes; ``Zero`` sends NaN and ``|x| <= 1e-35`` to ``default_left``
+  (those values become NaN before the ensemble).
   ``boost_from_average`` is already folded into the first tree; binary ``sigmoid:k``
   scales the raw score. Categorical splits and linear trees are rejected.
 """
@@ -395,6 +397,15 @@ def xgb_model(est: Any) -> dict[str, Any]:
             f"XGBoost booster {kind!r} is not supported",
             "use booster='gbtree' (dart scales trees at prediction time, gblinear has none)",
         )
+    # XGBoost 3.x also runs dart as booster="gbtree" plus dropout parameters
+    dart = json.loads(bst.save_config())["learner"]["gradient_booster"]["dart_train_param"]
+    dropout = {k: float(dart[k]) for k in ("rate_drop", "skip_drop", "one_drop") if k in dart}
+    if any(dropout.values()):
+        set_ = ", ".join(f"{k}={v:g}" for k, v in dropout.items() if v)
+        raise Unsupported(
+            f"XGBoost dart dropout ({set_}) is not supported",
+            "fit without rate_drop/skip_drop/one_drop (dart scales trees at prediction time)",
+        )
     gbtree = booster["model"]
     trees, info = gbtree["trees"], gbtree["tree_info"]
     try:
@@ -411,7 +422,7 @@ def xgb_model(est: Any) -> dict[str, Any]:
 def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
     g = ctx.graph
     missing = est.missing
-    if missing is not None and not (isinstance(missing, float) and math.isnan(missing)):
+    if missing is not None and not (isinstance(missing, float | np.floating) and np.isnan(missing)):
         raise Unsupported(
             f"XGBoost missing={missing!r} treats that value as missing",
             "use the default missing=np.nan and encode missing values as NaN",
@@ -434,7 +445,12 @@ def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
     )
     base = np.broadcast_to(base, (k,)) if len(base) == 1 else base
     with np.errstate(divide="ignore"):
-        margin = {"identity": base, "logit": np.log(base / (1 - base)), "log": np.log(base)}[link]
+        if link == "identity":
+            margin = base
+        elif link == "logit":
+            margin = np.log(base / (1 - base))
+        else:
+            margin = np.log(base)
     forest = _Forest(k, ctx.ftype, mode=LT)
     for tree, target in zip(model["trees"], model["tree_info"], strict=True):
         if int(tree["tree_param"].get("size_leaf_vector", "1")) > 1:
@@ -494,7 +510,40 @@ def _np(dtype: DType) -> Any:
 
 
 def lgbm_model(est: Any) -> dict[str, Any]:
-    return dict(est.booster_.dump_model())
+    """``dump_model()`` with the exact split thresholds of ``model_to_string()``.
+
+    The JSON dump writes +-inf as +-1e+300 (a NaN-only split's ``threshold=inf`` would
+    send +inf and values above 1e300 down the NaN branch); the text model keeps every
+    threshold verbatim (``%.17g``, ``inf``).
+    """
+    booster = est.booster_
+    model = dict(booster.dump_model())
+    text = booster.model_to_string().split("\nend of trees")[0]
+    blocks = text.split("\nTree=")[1:]
+    for info, block in zip(model["tree_info"], blocks, strict=True):
+        line = next((s for s in block.splitlines() if s.startswith("threshold=")), "threshold=")
+        exact = [float(v) for v in line.removeprefix("threshold=").split()]
+        stack = [info["tree_structure"]]
+        while stack:
+            node = stack.pop()
+            if "leaf_value" in node:
+                continue
+            if node["decision_type"] == "<=":
+                node["threshold"] = exact[int(node["split_index"])]
+            stack += [node["left_child"], node["right_child"]]
+    return model
+
+
+def lgbm_threshold(t: float) -> float:
+    """The ``x <= t`` threshold that routes like LightGBM, which reads ``|x| <= 1e-35`` as
+    0.0 before comparing (``-1e-35`` goes right of ``t = -1e-35``): thresholds in
+    ``[-1e-35, 0)`` become just below ``-1e-35``, those in ``[0, 1e-35]`` become ``1e-35``.
+    """
+    if -LGBM_ZERO <= t < 0.0:
+        return float(np.nextafter(-LGBM_ZERO, -np.inf))
+    if 0.0 <= t <= LGBM_ZERO:
+        return LGBM_ZERO
+    return t
 
 
 def _lgbm_nodes(node: dict[str, Any], out: list[dict[str, Any]]) -> int:
@@ -549,6 +598,8 @@ def _lightgbm(est: Any, frame: Frame, ctx: Context) -> Head:
                     "categorical_feature",
                 )
             f, t, kind = int(n["split_feature"]), float(n["threshold"]), n["missing_type"]
+            if kind != "Zero":  # with "Zero", |x| <= 1e-35 is missing (below)
+                t = lgbm_threshold(t)
             feature[j], threshold[j] = f, t
             left[j], right[j] = n["_left"], n["_right"]
             types_by_feature.setdefault(f, set()).add(kind)

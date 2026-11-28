@@ -6,6 +6,7 @@ numpy, onnx, scikit-learn or polars.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -60,17 +61,21 @@ class TensorType:
 TEMPORAL_UNITS: tuple[str, ...] = ("ns", "us", "ms")
 
 
+TEMPORAL_PATTERN = r"^(date|datetime\[(ns|us|ms)(, [^\]]+)?\])$"
+"""Valid ``temporal`` strings (the manifest JSON schema uses the same pattern)."""
+
+
 def parse_temporal(temporal: str) -> tuple[str, str | None]:
     """``"datetime[us]"`` -> ``("us", None)``, ``"datetime[ns, UTC]"`` -> ``("ns", "UTC")``,
     ``"date"`` -> ``("d", None)``; raises ``ValueError`` for anything else."""
-    if temporal == "date":
+    m = re.fullmatch(TEMPORAL_PATTERN[1:-1], temporal)
+    if m is None:
+        raise ValueError(
+            f"temporal must be 'date' or 'datetime[<ns|us|ms>[, <tz>]]', got {temporal!r}"
+        )
+    if m[1] == "date":
         return "d", None
-    if temporal.startswith("datetime[") and temporal.endswith("]"):
-        unit, sep, tz = temporal[len("datetime[") : -1].partition(",")
-        tz = tz.strip()
-        if unit in TEMPORAL_UNITS and (tz or not sep):
-            return unit, tz or None
-    raise ValueError(f"temporal must be 'date' or 'datetime[<ns|us|ms>[, <tz>]]', got {temporal!r}")
+    return m[2], m[3][2:] if m[3] else None
 
 
 @dataclass(frozen=True)

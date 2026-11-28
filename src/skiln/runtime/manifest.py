@@ -14,6 +14,7 @@ from skiln._version import __version__
 from skiln.ir.types import (
     PRECISIONS,
     TARGET_TIERS,
+    TEMPORAL_PATTERN,
     ColumnSchema,
     Dim,
     DType,
@@ -426,7 +427,7 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                     "type": "object",
                     "additionalProperties": {
                         "type": "string",
-                        "pattern": "^(date|datetime\\[(ns|us|ms)(, [^\\]]+)?\\])$",
+                        "pattern": TEMPORAL_PATTERN,
                     },
                 }
             },

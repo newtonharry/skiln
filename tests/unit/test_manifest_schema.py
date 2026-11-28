@@ -206,3 +206,39 @@ def test_to_json_refuses_non_finite_metadata() -> None:
 def test_output_names_must_be_non_empty() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         OutputSchema(("y", ""), DType.FLOAT64, ("N",))
+
+
+@pytest.mark.parametrize(
+    "temporal",
+    [
+        "date",
+        "datetime[us]",
+        "datetime[ns, UTC]",
+        "datetime[ms, Europe/London]",
+        "datetime[us,UTC]",
+        "datetime[us, ]",
+        "datetime[s]",
+        "Date",
+        "datetime[us, UTC]]",
+    ],
+)
+def test_parse_temporal_accepts_exactly_what_the_schema_accepts(temporal: str) -> None:
+    from skiln.ir.types import parse_temporal
+
+    schema = MANIFEST_JSON_SCHEMA_V1["properties"]["metadata"]["properties"]["temporal_columns"]
+    by_schema = jsonschema.Draft202012Validator(schema).is_valid({"c": temporal})
+    try:
+        parse_temporal(temporal)
+        by_parser = True
+    except ValueError:
+        by_parser = False
+    assert by_parser == by_schema
+
+
+def test_parse_temporal_rejects_a_trailing_newline() -> None:
+    """ECMA-262 ``$`` (the JSON Schema dialect) ends the string; Python's ``re`` ``$``
+    also matches before a final newline, so jsonschema alone would let it through."""
+    from skiln.ir.types import parse_temporal
+
+    with pytest.raises(ValueError):
+        parse_temporal("datetime[us]\n")

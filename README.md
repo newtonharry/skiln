@@ -188,7 +188,7 @@ Polars internals. Eager (`df.with_columns(...)`) and lazy (`lf.with_columns(...)
 | Kind | Supported |
 | --- | --- |
 | Plan | `select`, `with_columns`, `drop`, `rename`, left `join` against a static table (unique keys, single or composite) |
-| Expressions | columns, literals, `alias`, `cast` (strict or not; string to number is guarded), `+ - * / // % **`, comparisons (NaN sorts last and equals itself, as in Polars), Kleene `&`, `\|`, `~`, `^`, `is_null`, `is_nan`, `is_finite`, `is_infinite`, `is_between`, `is_in`, `fill_null` (value, expression, `zero`/`one`), `fill_nan`, `coalesce`, `clip`, `abs`, `sign`, `sqrt`, `cbrt`, `exp`, `log` (any base), `log1p`, `sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2`, `floor`, `ceil`, `round(0)`, `pow`, chained `when/then/otherwise` |
+| Expressions | columns, literals, `alias`, `cast` (strict or not; string to number is guarded), `+ - * / // % **`, comparisons (NaN sorts last and equals itself, as in Polars), Kleene `&`, `\|`, `~`, `^`, `is_null`, `is_nan`, `is_finite`, `is_infinite`, `is_between`, `is_in` (`nulls_equal` too), `fill_null` (value, expression, `zero`/`one`), `fill_nan`, `coalesce`, `clip`, `abs`, `sign`, `sqrt`, `cbrt`, `exp`, `log` (any base), `log1p`, `sin`, `cos`, `tan`, `arcsin`, `arccos`, `arctan`, `arctan2`, `floor`, `ceil`, `round(0)`, `pow`, chained `when/then/otherwise` |
 | Horizontal | `sum_horizontal`, `mean_horizontal`, `min_horizontal`, `max_horizontal`, `any_horizontal`, `all_horizontal` |
 | Datetimes (naive or UTC) | `.dt.year/month/day/hour/minute/second/weekday/ordinal_day/epoch/timestamp/date`, differences and `.dt.total_*`, datetime literals |
 | Strings | `.str.split(...).list.get(i)`, `.str.contains` (literal, or a regex without `\d \w \s \b`), `.str.starts_with`, `.str.ends_with`, `.str.strptime` / `.str.to_date` / `.str.to_datetime` (`%Y-%m-%d`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%dT%H:%M:%S`, optional trailing `Z`), `pl.concat_str` of strings |
@@ -216,7 +216,8 @@ Rejected, with the plan node, the output column and a fix hint:
 `quantile`, `poisson`, `gamma`, `tweedie`, `binary`, `multiclass`, and `rf` boosting) are
 read directly from the booster into one `TreeEnsemble`: XGBoost compares `x < t` in
 float32, LightGBM `x <= t` in float64 with each feature's `missing_type`
-(`zero_as_missing` included). Native categorical splits, `dart`, `gblinear`, linear trees
+(`zero_as_missing` included). Native categorical splits, `dart` (or `gbtree` with
+`rate_drop`/`skip_drop`/`one_drop`), `gblinear`, linear trees
 and other objectives are rejected.
 
 `skrub.TableVectorizer` compiles column by column from its fitted chains

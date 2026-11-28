@@ -296,14 +296,30 @@ def _is_null(v: object) -> bool:
 
 
 _NAT = np.iinfo(np.int64).min
+_INT64_MAX = int(np.iinfo(np.int64).max)
+_TICK_NS = {
+    "W": 7 * 86_400 * 10**9,
+    "D": 86_400 * 10**9,
+    "h": 3_600 * 10**9,
+    "m": 60 * 10**9,
+    "s": 10**9,
+    "ms": 10**6,
+    "us": 10**3,
+    "ns": 1,
+}
+"""Nanoseconds per ``datetime64`` tick unit (months and years have no fixed length)."""
+_EPOCH = _dt.datetime(1970, 1, 1)
 
 
 def _coerce_temporal(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
     """Datetimes as int64 epochs in the column's unit (days for a date); nulls -> NaT.
 
     Accepts datetime64 arrays (what pandas and polars ``to_numpy`` give) and object
-    arrays of ``datetime``/``date``/pandas ``Timestamp`` values (timezone-aware values are
-    converted to UTC) or nulls. Integers and strings are rejected: their unit is ambiguous.
+    arrays of ``datetime``/``date``/``datetime64``/pandas ``Timestamp`` values
+    (timezone-aware values are converted to UTC) or nulls. Integers and strings are
+    rejected: their unit is ambiguous. Units are converted with exact integer arithmetic
+    (flooring to the column's unit, e.g. a datetime to its day); values the column's
+    int64 epoch cannot hold raise ``InputValidationError``.
     """
     assert col.temporal is not None
     unit, _ = parse_temporal(col.temporal)
@@ -316,44 +332,73 @@ def _coerce_temporal(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray
         raise InputValidationError(
             f"column {col.name!r} ({col.temporal}) needs datetime values, got {arr.dtype}"
         )
-    items: list[Any] = []
-    for v in arr:
-        if _is_null(v) or type(v).__name__ == "NaTType":
-            items.append(np.datetime64("NaT", "ns"))
+    out = np.empty(arr.shape, dtype=np.int64)
+    for i, v in enumerate(arr):
+        if _is_null(v):
+            if not col.nullable:
+                raise InputValidationError(f"column {col.name!r} is not nullable but contains NaT")
+            out[i] = _NAT
             continue
-        if hasattr(v, "to_datetime64"):  # pandas Timestamp (keeps nanoseconds)
-            if getattr(v, "tzinfo", None) is not None:
-                v = v.tz_convert("UTC").tz_localize(None)
-            items.append(v.to_datetime64())
-        elif hasattr(v, "isoformat") and hasattr(v, "year"):  # datetime / date
-            if getattr(v, "tzinfo", None) is not None:
-                v = v.astimezone(_dt.UTC).replace(tzinfo=None)
-            items.append(np.datetime64(v))
-        else:
-            raise InputValidationError(
-                f"column {col.name!r} ({col.temporal}) needs datetime values, got "
-                f"{type(v).__name__} value {v!r}"
-            )
-    values = np.array(items, dtype=f"datetime64[{'ns' if np_unit == 'D' else np_unit}]")
-    return _to_epoch(values, np_unit, col)
+        ticks, tick_unit = _ticks(v, col)
+        epoch = ticks * _TICK_NS[tick_unit] // _TICK_NS[np_unit]  # Python ints: exact floor
+        if not -_INT64_MAX <= epoch <= _INT64_MAX:
+            raise _out_of_range(col)
+        out[i] = epoch
+    return out
+
+
+def _ticks(v: Any, col: ColumnSchema) -> tuple[int, str]:
+    """``(ticks, unit)`` since 1970-01-01 UTC of one non-null datetime-like value."""
+    if hasattr(v, "to_datetime64"):  # pandas Timestamp (keeps nanoseconds)
+        if getattr(v, "tzinfo", None) is not None:
+            v = v.tz_convert("UTC").tz_localize(None)
+        v = v.to_datetime64()
+    if isinstance(v, np.datetime64):
+        unit, count = np.datetime_data(v.dtype)
+        if unit not in _TICK_NS:  # months / years: whole days
+            unit, count, v = "D", 1, v.astype("datetime64[D]")
+        return int(v.astype(np.int64)) * count, unit
+    if isinstance(v, _dt.datetime):
+        if v.tzinfo is not None:
+            v = v.astimezone(_dt.UTC).replace(tzinfo=None)
+        return (v - _EPOCH) // _dt.timedelta(microseconds=1), "us"
+    if isinstance(v, _dt.date):
+        return (v - _EPOCH.date()).days, "D"
+    raise InputValidationError(
+        f"column {col.name!r} ({col.temporal}) needs datetime values, got "
+        f"{type(v).__name__} value {v!r}"
+    )
 
 
 def _to_epoch(arr: np.ndarray[Any, Any], np_unit: str, col: ColumnSchema) -> np.ndarray[Any, Any]:
     nat = np.isnat(arr)
     if nat.any() and not col.nullable:
         raise InputValidationError(f"column {col.name!r} is not nullable but contains NaT")
-    if np_unit == "D":  # floor to whole days, as a Date column holds
-        out = arr.astype("datetime64[D]").astype(np.int64)
-    else:
-        with np.errstate(over="raise"):
-            try:
-                out = arr.astype(f"datetime64[{np_unit}]").astype(np.int64)
-            except FloatingPointError as exc:
-                raise InputValidationError(
-                    f"column {col.name!r} has datetimes out of range"
-                ) from exc
+    unit, count = np.datetime_data(arr.dtype)
+    if unit not in _TICK_NS:  # months / years: whole days (cannot overflow)
+        unit, count, arr = "D", 1, arr.astype("datetime64[D]")
+    ticks = np.where(nat, 0, arr.astype(np.int64))
+    src, dst = _TICK_NS[unit] * count, _TICK_NS[np_unit]
+    if src % dst == 0:  # to a finer (or the same) unit
+        ratio = src // dst
+        if (np.abs(ticks) > _INT64_MAX // ratio).any():
+            raise _out_of_range(col)
+        out = ticks * ratio
+    elif dst % src == 0:  # to a coarser unit: floor (a datetime -> its day)
+        out = np.floor_divide(ticks, dst // src)
+    else:  # e.g. datetime64[7s] -> ms: exact Python integers
+        exact = [int(v) * src // dst for v in ticks]
+        if any(abs(v) > _INT64_MAX for v in exact):
+            raise _out_of_range(col)
+        out = np.array(exact, dtype=np.int64)
     out[nat] = _NAT
     return out
+
+
+def _out_of_range(col: ColumnSchema) -> InputValidationError:
+    return InputValidationError(
+        f"column {col.name!r} has datetimes out of range for {col.temporal} (an int64 epoch)"
+    )
 
 
 def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:

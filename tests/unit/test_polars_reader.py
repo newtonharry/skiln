@@ -639,3 +639,192 @@ def test_serving_accepts_polars_pandas_and_python_datetimes() -> None:
     np.testing.assert_allclose(model.predict(rows), expected, rtol=1e-12)
     with pytest.raises(skiln.InputValidationError, match="datetime"):
         model.predict({**rows, "when": np.arange(len(df))})
+
+
+# ======================================================================= null and range semantics
+
+
+def _exported(step: Any, df: pl.DataFrame) -> None:
+    """Parity-checked export, then an independent comparison with Polars."""
+    _independent(skiln.export(step, df), step, df)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (pl.Int64, [1, 2, None, 1]),
+        (pl.Float64, [1.5, -2.0, None, 1.5]),
+        (pl.Boolean, [True, False, None, True]),
+        (pl.String, ["a", "b", None, "a"]),
+    ],
+)
+def test_eq_missing_and_ne_missing_treat_null_as_a_value(dtype: Any, values: list[Any]) -> None:
+    df = pl.DataFrame({"x": values, "y": [values[0], values[0], None, values[1]]})
+    df = df.cast(dtype)
+    step = FunctionTransformer(
+        lambda d: d.select(
+            eq_lit=pl.col("x").eq_missing(values[0]),
+            ne_lit=pl.col("x").ne_missing(values[0]),
+            eq_col=pl.col("x").eq_missing(pl.col("y")),
+            ne_col=pl.col("x").ne_missing(pl.col("y")),
+        )
+    )
+    expected = step.transform(df)
+    assert expected["ne_lit"].to_list() == [False, True, True, False]
+    _exported(step, df)
+
+
+@pytest.mark.parametrize(("dtype", "lo"), [(pl.Int8, -128), (pl.UInt8, 0), (pl.Int32, -(2**31))])
+@pytest.mark.parametrize("source", [pl.Float64, pl.Float32])
+def test_float_to_int_cast_truncates_negative_fractions_inside_the_range(
+    dtype: Any, lo: int, source: Any
+) -> None:
+    edges = [lo - 1.0, lo - 0.9999, lo - 0.5, float(lo), -1.0, -0.5, 0.0, 0.5]
+    edges += [127.9999, 128.0, 255.9999, 256.0, 2.0**31 - 1, 2.0**31, -(2.0**63), 2.0**63]
+    df = pl.DataFrame({"x": edges}, schema={"x": source})
+    step = FunctionTransformer(lambda d: d.select(pl.col("x").cast(dtype, strict=False)))
+    got = skiln.export(step, df, verify="none").transform(df)[:, 0]
+    expected = step.transform(df).to_series().to_numpy().astype(float)
+    np.testing.assert_array_equal(got, expected)
+    if dtype == pl.Int8:
+        assert expected[1] == -128 and expected[2] == -128  # -128.9999 -> -128 in Polars
+    if dtype == pl.UInt8:
+        assert expected[2] == 0  # -0.5 -> 0
+
+
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize("listed_null", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "values", "items"),
+    [
+        (pl.String, ["a", "b", None, "c"], ["a", "c"]),
+        (pl.Int64, [1, 2, None, 3], [1, 3]),
+        (pl.Float64, [1.5, 2.0, None, 3.0], [1.5, 3.0]),
+    ],
+)
+def test_is_in_honours_nulls_equal(
+    dtype: Any, values: list[Any], items: list[Any], listed_null: bool, nulls_equal: bool
+) -> None:
+    df = pl.DataFrame({"x": values}, schema={"x": dtype})
+    listed = [*items, None] if listed_null else items
+    step = FunctionTransformer(
+        lambda d: d.select(pl.col("x").is_in(listed, nulls_equal=nulls_equal))
+    )
+    null_row = step.transform(df)["x"][2]
+    assert null_row == (listed_null if nulls_equal else None)
+    _exported(step, df)
+
+
+def test_split_get_of_a_null_string_stays_null_for_delimiters_inside_the_null_token() -> None:
+    df = pl.DataFrame({"s": ["a:b", None, "x", "n:k"]})
+    step = FunctionTransformer(
+        lambda d: d.select(
+            *(
+                pl.col("s").str.split(sep).list.get(i, null_on_oob=True).is_null().alias(f"{n}{i}")
+                for n, sep in enumerate([":", "skiln", "\x1f", "n"])
+                for i in (0, -1)
+            )
+        )
+    )
+    assert step.transform(df).row(1) == (True,) * 8
+    _exported(step, df)
+
+
+def test_normalised_matches_never_hit_the_null_token() -> None:
+    df = pl.DataFrame({"s": ["a", None, "\x1fSKILN:NULL\x1f", "skiln:null"]})
+    step = FunctionTransformer(
+        lambda d: d.select(
+            upper=pl.col("s").str.to_uppercase().eq_missing("\x1fSKILN:NULL\x1f"),
+            strip=pl.col("s").str.strip_chars("\x1f").eq_missing("skiln:null"),
+        )
+    )
+    assert step.transform(df).row(1) == (False, False)
+    model = skiln.export(step, df[:2], verify="none")  # row 2 is the reserved token itself
+    np.testing.assert_array_equal(model.transform(df[:2]), [[0.0, 0.0], [0.0, 0.0]])
+    np.testing.assert_array_equal(model.transform(df[3:]), [[0.0, 1.0]])
+
+
+# ============================================================================ normalised predicates
+
+
+STRIP_CASES = {
+    "whitespace": (None, "a b"),
+    "dash": ("-", "a-b"),
+    "dash_space": ("- ", "a- "),
+}
+
+
+@pytest.mark.parametrize("case", list(STRIP_CASES))
+def test_strip_chars_then_contains_starts_with_ends_with_match_polars(case: str) -> None:
+    import itertools
+
+    chars, alphabet = STRIP_CASES[case]
+    raw = ["".join(p) for n in range(6) for p in itertools.product(alphabet, repeat=n)]
+    values = sorted({"".join(p) for n in range(4) for p in itertools.product(alphabet, repeat=n)})
+    df = pl.DataFrame({"s": [*raw, None]}, schema={"s": pl.String})
+    stripped = pl.col("s").str.strip_chars(chars)
+    step = FunctionTransformer(
+        lambda d: d.select(
+            *(
+                getattr(stripped.str, op)(
+                    v, **({"literal": True} if op == "contains" else {})
+                ).alias(f"{op}{i}")
+                for i, v in enumerate(values)
+                for op in ("contains", "starts_with", "ends_with")
+            )
+        )
+    )
+    got = skiln.export(step, df, verify="none").transform(df)
+    expected = step.transform(df).to_numpy()
+    np.testing.assert_array_equal(got, np.where(expected == None, np.nan, expected).astype(float))  # noqa: E711
+
+
+def test_serving_converts_dates_and_datetimes_exactly_or_rejects_them() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2000, 1, 1), date(1969, 5, 5), None],
+            "t": pl.Series(
+                [datetime(2000, 1, 1), datetime(2001, 1, 1, 5), None], dtype=pl.Datetime("ns")
+            ),
+        }
+    )
+    step = FunctionTransformer(
+        lambda d: d.select(
+            y=pl.col("d").dt.year(),
+            m=pl.col("d").dt.month(),
+            day=pl.col("d").dt.day(),
+            h=pl.col("t").dt.hour(),
+        )
+    )
+    model = skiln.export(step, df)
+    days = [date(1600, 1, 1), date(2500, 1, 1), datetime(1969, 12, 31, 12), datetime(1600, 3, 1, 1)]
+    times = [datetime(2000, 1, 1, 7)] * 4
+    expected = step.transform(
+        pl.DataFrame(
+            {"d": [v.date() if isinstance(v, datetime) else v for v in days], "t": times},
+            schema={"d": pl.Date, "t": pl.Datetime("ns")},
+        )
+    ).to_numpy()
+    for d_col in (
+        np.array(days, dtype=object),
+        np.array([np.datetime64(v) for v in days], dtype=object),
+        np.array(days[:2], dtype="datetime64[D]").tolist() + days[2:],
+    ):
+        got = model.transform(
+            {"d": np.array(d_col, dtype=object), "t": np.array(times, dtype=object)}
+        )
+        np.testing.assert_array_equal(got, expected)
+    got = model.transform(
+        {"d": np.array(days, dtype="datetime64[us]"), "t": np.array(times, dtype="datetime64[s]")}
+    )
+    np.testing.assert_array_equal(got, expected)
+    one_day = np.array([date(2000, 1, 1)], dtype=object)
+    for t_col in (
+        np.array([datetime(2500, 1, 1)], dtype=object),
+        np.array([datetime(1600, 1, 1)], dtype=object),
+        np.array(["2500-01-01"], dtype="datetime64[us]"),
+        np.array(["2500-01-01"], dtype="datetime64[D]"),
+        np.array(["1600-01-01"], dtype="datetime64[D]"),
+    ):
+        with pytest.raises(skiln.InputValidationError, match="out of range"):
+            model.transform({"d": one_day, "t": t_col})

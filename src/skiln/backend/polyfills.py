@@ -22,7 +22,8 @@ UTC datetimes, before 1970 included. Weekday is ISO (1 = Monday ... 7 = Sunday).
 garbage and throws (failing the whole batch) on overflow, subnormals or an empty string.
 So every string cast is guarded: ``RegexFullMatch`` decides which rows Polars accepts,
 the others are replaced by a harmless literal before ``Cast``, and magnitudes ``Cast``
-cannot take are computed separately (``m * 10**e``, or +-inf / +-0 when certain).
+cannot take are computed separately (the exact decimal exponent from ``StringSplit``
+digit counts decides +-inf / +-0 or a rescaled parse).
 ``str.strptime`` mirrors chrono's grammar for fixed ISO formats (ASCII whitespace before
 numeric fields, 1-2 digit fields, signed years, leap second 60) and checks the calendar
 date (``2024-02-30`` and month 13 are rejected) with integer arithmetic.
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -338,24 +340,17 @@ def split_get(b: _B, s: Value, delimiter: str, index: int) -> Value:
     """``s.split(delimiter)[index]`` (Python semantics), ``STRING_NULL`` if out of range."""
     lw = b.lw
     n = s.shape[0] if s.shape else None
-    parts = lw.out.fresh_value(DType.STRING, (n, None))
-    count = lw.out.fresh_value(DType.INT64, s.shape)
-    lw.emit_multi("StringSplit", [s], {"delimiter": delimiter}, [parts, count])
+    parts, count = _split_parts(b, s, delimiter)
     # ONNX Runtime splits "" into no parts; Python (and Polars) into [""]
     count = b.where(b.bool_("Equal", s, b.s("")), b.i(1), count)
     width = max(index + 1, 1)
-    shape = lw.emit(
-        "Concat",
-        [lw.emit("Shape", [s], dtype=DType.INT64, shape=(1,)), lw.ints([width])],
-        {"axis": 0},
-        shape=(2,),
-    )
-    pad = lw.emit(
-        "Expand", [lw.out.const(np.full((1, width), "", dtype=object)), shape], shape=(n, width)
-    )
-    padded = lw.emit("Concat", [parts, pad], {"axis": 1}, shape=(n, None))
+    padded = _pad_columns(b, s, parts, "", width)
     k = b.i(index) if index >= 0 else b("Add", count, b.i(index))  # broadcasts to [N]
-    ok = b.all_(b.bool_("GreaterOrEqual", k, b.i(0)), b.bool_("Less", k, count))
+    ok = b.all_(
+        b.bool_("Not", b.bool_("Equal", s, b.s(STRING_NULL))),  # ":" splits the null token
+        b.bool_("GreaterOrEqual", k, b.i(0)),
+        b.bool_("Less", k, count),
+    )
     safe = b.where(ok, k, b.i(0))
     got = lw.emit("GatherElements", [padded, b.unsqueeze1(safe)], {"axis": 1}, shape=(n, 1))
     return b.where(ok, b.squeeze1(got), b.s(STRING_NULL))
@@ -372,29 +367,13 @@ FLOAT_SYNTAX = r"[+-]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|(?i:nan|inf|infini
 """Every string Polars' ``cast(Float64, strict=False)`` accepts (no whitespace, no hex)."""
 _SPECIAL = r"[+-]?(?i:nan|inf|infinity)"
 _ZERO = r"[+-]?(?:0+\.?0*|0*\.0+)(?:[eE][+-]?\d+)?"
-
-
-def _mantissa(int_digits: int, frac_zeros: int) -> str:
-    """A non-zero mantissa with at most ``int_digits`` significant integer digits, or
-    with a zero integer part and at most ``frac_zeros`` leading fraction zeros."""
-    return (
-        rf"(?:0*[1-9]\d{{0,{int_digits - 1}}}(?:\.\d*)?"
-        rf"|0*\.0{{0,{frac_zeros}}}[1-9]\d*)"
-    )
-
-
-_SAFE = (  # magnitude provably in [1e-308, 1e308): Cast parses it exactly
-    rf"[+-]?(?:{_mantissa(300, 299)}"
-    rf"|{_mantissa(100, 99)}[eE][+-]?0*(?:1\d\d|\d{{1,2}})"
-    rf"|{_mantissa(1, 99)}[eE]"
-    rf"(?:\+?0*(?:30[0-7]|[12]\d\d|\d{{1,2}})|-0*(?:20[0-7]|1\d\d|\d{{1,2}})))"
-)
-_SCALED = rf"[+-]?{_mantissa(100, 99)}[eE][+-]?\d+"
-"""Any exponent: ``m * 10**e1 * 10**e2``. # shortcut: up to 2 ulp off Polars' correctly
-rounded parse (and +-inf within ~1 ulp of the float64 maximum); only strings with an
-exponent beyond the ``_SAFE`` ranges get here."""
-_HUGE = r"[+-]?0*[1-9]\d{309,}(?:\.\d*)?(?:[eE]\+?\d+)?"  # >= 1e309: +-inf
-_TINY = r"[+-]?0*\.0{330,}[1-9]\d*(?:[eE]-\d+)?"  # < 1e-330: +-0
+_EXPONENT_CLAMP = 10**18
+"""Exponents beyond this (a string of ~10**18 digits could compensate) saturate."""
+_HI_EDGE = float(Fraction(2**1024 - 2**970, 10))
+"""round(M / 10), M the smallest value that rounds to +inf: v / 10 rounding below it
+proves v finite."""
+_LO_EDGE = float(Fraction(2) ** -1022 * 10**20)
+"""round(DBL_MIN * 1e20): v * 1e20 rounding above it proves v normal."""
 
 
 def int_pattern(lo: int, hi: int) -> str:
@@ -430,31 +409,110 @@ def number_pattern(to: DType, lo: int | None = None, hi: int | None = None) -> s
 
 
 def parse_float(b: _B, s: Value) -> Value:
-    """float64 of the Polars-valid float strings in ``s`` (NaN elsewhere)."""
+    """float64 of the Polars-valid float strings in ``s`` (NaN elsewhere).
+
+    ``Cast`` (``std::stod``) is correctly rounded but throws outside the normal range, so
+    the decimal exponent ``T`` of the leading significant digit is computed exactly first
+    (digit counts by ``StringSplit``, any number of digits and zeros): ``|T| <= 307`` casts
+    the string itself, ``T >= 309`` is +-inf and ``T <= -325`` is +-0. ``T = 308`` and
+    ``-324 <= T <= -308`` cast the string when a rescaled parse ``q`` proves it in range,
+    else return ``q`` scaled back. # shortcut: that fallback rounds twice (<= 1 ulp off
+    Polars within an ulp of the float64 maximum, at or just above DBL_MIN, and for
+    subnormals).
+    """
     lit = b.s
-    neg = b.match(s, "-.*")
-    is_safe = b.any_(b.match(s, _SAFE), b.match(s, _SPECIAL))
-    value = b.cast(b.where(is_safe, s, lit("0")), DType.FLOAT64)
-    # m * 10**e for a mantissa Cast can take and any exponent
-    scaled = b.match(s, _SCALED)
-    src = b.where(scaled, s, lit("1e0"))
-    lower = b.match(src, ".*e.*")
+    neg = b.match(s, "-(?s:.*)")
+    special = b.match(s, _SPECIAL)
+    zero = b.match(s, _ZERO)
+    number = b.all_(b.match(s, FLOAT_SYNTAX), b.bool_("Not", special), b.bool_("Not", zero))
+    src = b.where(number, s, lit("1"))  # non-zero, no special: [+-]I[.F][(e|E)X]
     mant = split_get(b, split_get(b, src, "e", 0), "E", 0)
-    expo = b.where(lower, split_get(b, src, "e", 1), split_get(b, src, "E", 1))
-    small = b.match(expo, r"[+-]?0*\d{1,9}")
-    expo = b.where(small, expo, b.where(b.match(expo, "-.*"), lit("-999999999"), lit("999999999")))
-    m = b.cast(mant, DType.FLOAT64)
-    e = b.cast(b.cast(expo, DType.INT64), DType.FLOAT64)
-    e1 = b("Clip", e, b.f(-300.0), b.f(300.0))
-    e2 = b("Clip", b("Sub", e, e1), b.f(-700.0), b.f(700.0))
-    ten = b.f(10.0)
-    big = b("Mul", b("Mul", m, b("Pow", ten, e1)), b("Pow", ten, e2))
-    signed_inf = b.where(neg, b.f(-math.inf), b.f(math.inf))
-    signed_zero = b.where(neg, b.f(-0.0), b.f(0.0))
-    value = b.where(is_safe, value, b.where(scaled, big, b.f(math.nan)))
-    value = b.where(b.match(s, _HUGE), signed_inf, value)
-    value = b.where(b.any_(b.match(s, _ZERO), b.match(s, _TINY)), signed_zero, value)
-    return value
+    lower, upper = b.match(src, ".*e.*"), b.match(src, ".*E.*")
+    expo = b.where(lower, split_get(b, src, "e", 1), split_get(b, src, "E", -1))
+    expo = b.where(b.any_(lower, upper), expo, lit("0"))
+    clamp = b.where(b.match(expo, "-.*"), lit(f"-{_EXPONENT_CLAMP}"), lit(f"{_EXPONENT_CLAMP}"))
+    e = b.cast(b.where(b.match(expo, r"[+-]?0*\d{1,18}"), expo, clamp), DType.INT64)
+    unsigned = split_get(b, split_get(b, mant, "-", -1), "+", -1)
+    dotted = b("StringConcat", unsigned, lit("."))  # "12" -> "12." so field 1 always exists
+    int_part, frac = split_get(b, dotted, ".", 0), split_get(b, dotted, ".", 1)
+    has_int = b.bool_("Not", b.match(int_part, "0*"))
+    one = lit("1")
+    int_lead = b(
+        "Sub",
+        _digit_count(b, int_part),
+        b("Add", _leading_zeros(b, b.where(has_int, int_part, one)), b.i(1)),
+    )
+    frac_lead = b("Neg", b("Add", _leading_zeros(b, b.where(has_int, one, frac)), b.i(1)))
+    lead = b.where(has_int, int_lead, frac_lead)  # mant = r * 10**lead, 1 <= |r| < 10
+    t = b("Add", lead, e)
+
+    def between(lo: int, hi: int) -> Value:
+        return b.all_(b.bool_("GreaterOrEqual", t, b.i(lo)), b.bool_("LessOrEqual", t, b.i(hi)))
+
+    hi_edge, lo_edge = b.bool_("Equal", t, b.i(308)), between(-324, -308)
+    # q = v / 10 (T = 308), v * 1e20 (lo edge) or r (elsewhere): always a normal float
+    shift = b.where(hi_edge, b.i(307), b.where(lo_edge, b("Add", t, b.i(20)), b.i(0)))
+    q_exp = b.cast(b("Sub", shift, lead), DType.STRING)
+    q = b.cast(b("StringConcat", b("StringConcat", mant, lit("e")), q_exp), DType.FLOAT64)
+    aq = b("Abs", q)
+    castable = b.any_(
+        between(-307, 307),
+        b.all_(hi_edge, b.bool_("Less", aq, b.f(_HI_EDGE))),
+        b.all_(lo_edge, b.bool_("Greater", aq, b.f(_LO_EDGE))),
+    )
+    castable = b.any_(b.all_(number, castable), special)
+    direct = b("Abs", b.cast(b.where(castable, s, lit("0")), DType.FLOAT64))
+    out_of_range = b.where(b.bool_("Greater", t, b.i(0)), b.f(math.inf), b.f(0.0))
+    rescaled = b.where(hi_edge, b("Mul", aq, b.f(10.0)), b("Mul", aq, b.f(1e-20)))
+    magnitude = b.where(b.any_(hi_edge, lo_edge), rescaled, out_of_range)
+    magnitude = b.where(castable, direct, b.where(number, magnitude, b.f(math.nan)))
+    magnitude = b.where(zero, b.f(0.0), magnitude)
+    return b("Mul", magnitude, b.where(neg, b.f(-1.0), b.f(1.0)))  # Where drops -0.0's sign
+
+
+def _split_parts(b: _B, s: Value, delimiter: str) -> tuple[Value, Value]:
+    """``StringSplit``: ``[N, W]`` parts (padded with "") and ``[N]`` counts."""
+    lw = b.lw
+    n = s.shape[0] if s.shape else None
+    parts = lw.out.fresh_value(DType.STRING, (n, None))
+    count = lw.out.fresh_value(DType.INT64, s.shape)
+    lw.emit_multi("StringSplit", [s], {"delimiter": delimiter}, [parts, count])
+    return parts, count
+
+
+def _digit_count(b: _B, digits: Value) -> Value:
+    """``len(digits)`` of a digit string: one more part per occurrence of each digit."""
+    total = b.i(-10)
+    for d in "0123456789":
+        total = b("Add", total, _split_parts(b, digits, d)[1])
+    return b.where(b.bool_("Equal", digits, b.s("")), b.i(0), total)  # "" has no parts
+
+
+def _leading_zeros(b: _B, digits: Value) -> Value:
+    """Leading "0"s of a digit string holding a non-zero digit: the index of the first
+    non-empty part of ``split("0")``."""
+    parts, _ = _split_parts(b, digits, "0")
+    padded = _pad_columns(b, digits, parts, "x", 1)  # never [N, 0]
+    filled = b.cast(b.bool_("Not", b.bool_("Equal", padded, b.s(""))), DType.INT32)
+    return b.lw.emit(
+        "ArgMax", [filled], {"axis": 1, "keepdims": 0}, dtype=DType.INT64, shape=digits.shape
+    )
+
+
+def _pad_columns(b: _B, s: Value, parts: Value, fill: str, width: int) -> Value:
+    """``parts`` (``[N, W]``, one row per ``s``) with ``width`` ``fill`` columns appended."""
+    lw = b.lw
+    n = s.shape[0] if s.shape else None
+    shape = lw.emit(
+        "Concat",
+        [lw.emit("Shape", [s], dtype=DType.INT64, shape=(1,)), lw.ints([width])],
+        {"axis": 0},
+        shape=(2,),
+    )
+    pad = lw.emit(
+        "Expand", [lw.out.const(np.full((1, width), fill, dtype=object)), shape], shape=(n, width)
+    )
+    return lw.emit("Concat", [parts, pad], {"axis": 1}, shape=(n, None))
 
 
 def _parse_number(lw: _Lowering, node: IRNode) -> None:
@@ -507,7 +565,7 @@ def parse_datetime(b: _B, s: Value, fmt: str, unit: str) -> Value:
         date_src, time_src = split_get(b, src, "T", 0), split_get(b, src, "T", 1)
     else:
         date_src = time_src = src
-    neg = b.match(date_src, rf"{WS}*-.*")
+    neg = b.match(date_src, rf"{WS}*-(?s:.*)")
 
     def dash(i: int) -> Value:  # the i-th field after the year (a negative year adds a "-")
         return b.where(neg, split_get(b, date_src, "-", i + 1), split_get(b, date_src, "-", i))
@@ -526,7 +584,8 @@ def parse_datetime(b: _B, s: Value, fmt: str, unit: str) -> Value:
         if "T" in fmt:
             hour = to_int(time_src)
         else:  # "<day><ws+><hour>" or adjacent digits "dhh"/"ddhh" (chrono's greedy %d)
-            adj4, adj3 = b.match(day_tok, rf"{WS}*\d{{4}}.*"), b.match(day_tok, rf"{WS}*\d{{3}}:.*")
+            adj4 = b.match(day_tok, rf"{WS}*\d{{4}}(?s:.*)")
+            adj3 = b.match(day_tok, rf"{WS}*\d{{3}}:(?s:.*)")
             hour_tok = split_get(b, day_tok, ":", 0)
             for ch in " \t\n\v\f\r":
                 hour_tok = split_get(b, hour_tok, ch, -1)

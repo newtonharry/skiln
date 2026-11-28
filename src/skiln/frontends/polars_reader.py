@@ -339,23 +339,38 @@ def _case_regex(value: str, case: str | None) -> str | None:
 
 def fold_pattern(fold: Fold, value: str, *, mode: str = "full") -> str | None:
     """RE2 matching raw strings whose ``fold`` equals ``value`` (``mode="full"``), or
-    contains / starts with / ends with it; None if no string can match."""
+    contains / starts with / ends with it; None if no string can match.
+
+    A raw string is ``lead + core + trail``: ``lead``/``trail`` are its maximal runs of
+    stripped characters, ``core`` starts and ends with a kept one (or is empty). Folding
+    keeps ``case(core)``, so a match of ``value`` must lie inside ``core``. Where ``value``
+    starts (ends) with a stripped character, a kept character must precede (follow) the
+    match; where it starts (ends) with a kept one, the match cannot spill into ``lead``
+    (``trail``) by construction.
+    """
     strip = (
         (UNICODE_WHITESPACE if fold.strip_chars is None else fold.strip_chars) if fold.strip else ""
     )
-    if strip and value and (value[0] in strip or value[-1] in strip) and mode == "full":
+    lead_stripped = bool(strip and value and value[0] in strip)
+    trail_stripped = bool(strip and value and value[-1] in strip)
+    if (lead_stripped and mode in ("full", "starts")) or (
+        trail_stripped and mode in ("full", "ends")
+    ):
         return None  # a stripped string never starts or ends with a stripped character
     core = _case_regex(value, fold.case)
     if core is None:
         return None
     ws = f"{_cls(strip)}*" if strip else ""
     anything = "(?s:.*)"
+    kept = "[^" + "".join(f"\\x{{{ord(c):x}}}" for c in sorted(set(strip))) + "]"
+    before = f"{anything}{kept}{anything}" if lead_stripped else anything
+    after = f"{anything}{kept}{anything}" if trail_stripped else anything
     if mode == "contains":
-        return f"{anything}{core}{anything}"
+        return f"{before}{core}{after}"
     if mode == "starts":
-        return f"{ws}{core}{anything}"
+        return f"{ws}{core}{after}"
     if mode == "ends":
-        return f"{anything}{core}{ws}"
+        return f"{before}{core}{ws}"
     return f"{ws}{core}{ws}"
 
 
@@ -370,14 +385,19 @@ def fold_match(
             "normalise the column before calling the model, or reduce the vocabulary",
             DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
         )
+    g = ctx.graph
+    null = g.op("Equal", source, g.scalar(STRING_NULL, DType.STRING))
+    not_null = g.op("Not", null)  # the null token folds to nothing ("\x1fSKILN:NULL\x1f")
     out: list[Value | None] = []
     for v in values:
         if v == STRING_NULL:
-            out.append(ctx.graph.op("Equal", source, ctx.graph.scalar(STRING_NULL, DType.STRING)))
+            out.append(null)
             continue
         pattern = fold_pattern(fold, v)
         out.append(
-            None if pattern is None else ctx.graph.op("RegexFullMatch", source, pattern=pattern)
+            None
+            if pattern is None
+            else g.op("And", not_null, g.op("RegexFullMatch", source, pattern=pattern))
         )
     return out
 
@@ -870,13 +890,18 @@ class _Reader:
                 g.op("Not", g.op("Equal", c.value, self.const(0, c.value.dtype))), c.valid, dtype
             )
         lo, hi = _INT_BOUNDS[_name(dtype)]
-        if src == "float":  # truncate; NaN / out of range -> null
+        if src == "float":  # truncate toward zero; NaN / out of range -> null
             x = c.value
-            fits = g.op(
-                "And",
-                g.op("GreaterOrEqual", x, g.scalar(float(lo), x.dtype)),
-                g.op("Less", x, g.scalar(float(hi) + 1.0, x.dtype)),
+            # (lo - 1, hi + 1) exclusive: -128.9 truncates to -128. Where lo - 1 is not
+            # representable (-2**63 in float64, -2**31 in float32) no value lies between it
+            # and lo, so x >= lo is the same test.
+            below = NP_DTYPES[x.dtype].type(lo - 1)
+            above = (
+                g.op("Greater", x, g.scalar(float(below), x.dtype))
+                if int(below) == lo - 1
+                else g.op("GreaterOrEqual", x, g.scalar(float(lo), x.dtype))
             )
+            fits = g.op("And", above, g.op("Less", x, g.scalar(float(hi) + 1.0, x.dtype)))
             safe = g.op("Where", fits, x, g.scalar(0.0, x.dtype))
             value = g.op("Cast", safe, to=DType.INT64.value)
             return PCol(value, self.both(c.valid, fits), dtype)
@@ -1052,7 +1077,7 @@ class _Reader:
                 "Where",
                 both_null,
                 self.rows,
-                g.op("Where", one_null, g.op("Not", self.rows), value),
+                g.op("Where", one_null, g.op("Not", self.rows), eq()),
             )
             return PCol(eqv if base == "Eq" else g.op("Not", eqv), None, bool_t)
         return PCol(value, self.both(a.valid, b.valid), bool_t)
@@ -1325,10 +1350,19 @@ def _f_bool(name: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], 
 
 
 def _is_in(r: _Reader, x: PCol, values: PCol, data: tuple[Any, ...], dtype: Any) -> PCol:
-    items = values_of(r, values)
+    """``is_in``: null rows are null, or with ``nulls_equal=True`` whether None is listed."""
+    listed = values_of(r, values)
+    items = [v for v in listed if v is not None]
+    out = _is_in_values(r, x, items, dtype)
+    null = r.null_mask(x)
+    if not data[1] or null is None:  # data[1]: nulls_equal
+        return out
+    null_hit = r.rows if None in listed else r.g.op("Not", r.rows)
+    return PCol(r.g.op("Where", null, null_hit, out.value), None, dtype)
+
+
+def _is_in_values(r: _Reader, x: PCol, items: list[Any], dtype: Any) -> PCol:
     g = r.g
-    if None in items:
-        raise r.fail("is_in with a null in the list is not supported")
     k = kind(x.dtype)
     series = _pl().Series(items, dtype=x.dtype if k != "str" else _pl().String)
     if x.fold is not None:

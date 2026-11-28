@@ -636,10 +636,10 @@ def _xgb_splits(est: Any) -> list[tuple[float, int, float]]:
 
 
 def _lgbm_splits(est: Any) -> list[tuple[float, int, float]]:
-    from skiln.frontends.trees import LGBM_ZERO
+    from skiln.frontends.trees import LGBM_ZERO, lgbm_model
 
     out: list[tuple[float, int, float]] = []
-    for info in est.booster_.dump_model()["tree_info"]:
+    for info in lgbm_model(est)["tree_info"]:
         root = info["tree_structure"]
         total = max(float(root.get("internal_count", 1)), 1.0)
         stack = [root]

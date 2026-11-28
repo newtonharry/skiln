@@ -195,6 +195,21 @@ def test_string_split_get_matches_polars_list_get(index: int) -> None:
     assert [None if v == STRING_NULL else v for v in got] == expected
 
 
+@pytest.mark.parametrize("delimiter", [":", "skiln", "\x1f", "n", "l"])
+@pytest.mark.parametrize("index", [0, 1, -1])
+def test_string_split_get_of_the_null_token_is_null(delimiter: str, index: int) -> None:
+    got, _, _ = run(
+        lambda g, s: g.op("StringSplitGet", s, delimiter=delimiter, index=index),
+        s=strings([STRING_NULL, f"a{delimiter}b"]),
+    )
+    assert got[0] == STRING_NULL and got[1] == ("a" if index == 0 else "b")
+
+
+def test_float_parse_on_an_empty_batch() -> None:
+    got, _, _ = run(lambda g, s: g.op("ParseNumber", s, to=DType.FLOAT64.value), s=strings([]))
+    assert got.shape == (0,)
+
+
 def test_string_split_get_on_an_empty_batch() -> None:
     got, _, _ = run(lambda g, s: g.op("StringSplitGet", s, delimiter="/", index=2), s=strings([]))
     assert got.shape == (0,)
@@ -232,8 +247,42 @@ NUMBERS = [
     "1.7976931348623157e307",
     "2.2250738585072014e-308",
     "123456789012345678901234567890",
+    # every syntax-valid string parses: long significands against any exponent
+    "1" + "0" * 305,
+    "1" + "0" * 308,
+    "-1" + "0" * 308,
+    "0." + "0" * 310 + "1",
+    "1" + "0" * 150 + "e-100",
+    "0." + "0" * 150 + "1e100",
+    "0." + "0" * 400 + "1e400",
+    "1" + "0" * 400 + "e-400",
+    "-" + "0" * 500 + "1e-1",
+    "000" + "9" * 400 + ".5e-390",
+    "1e+0000000000000000000000005",
+    "1e-99999999999999999999999",
+    "17976931348623157e292",
+    "1797693134862315807e290",
+    "1.7976931348623159e308",
+    "2.2250738585072011e-308",
+    "4.9406564584124654e-324",
+    "-1e-400",
+    ".5",
+    "5.",
+    "-.5E3",
+    "+5.e-3",
     STRING_NULL,
     *(repr(v) for v in RNG.normal(size=500) * 10.0 ** RNG.integers(-30, 30, 500)),
+    *(
+        f"{sign}{'0' * z}{digits}.{'0' * f}{digits[::-1]}e{e}"
+        for sign, z, digits, f, e in zip(
+            RNG.choice(["", "-", "+"], 300),
+            RNG.integers(0, 3, 300),
+            ("".join(RNG.choice(list("0123456789"), n)) or "0" for n in RNG.integers(0, 60, 300)),
+            RNG.choice([0, 1, 5, 120, 340], 300),
+            RNG.integers(-700, 700, 300),
+            strict=True,
+        )
+    ),
 ]
 
 
@@ -250,7 +299,7 @@ def test_guarded_float_cast_matches_polars_and_never_crashes(to: DType, dtype: A
     np.testing.assert_array_equal(valid, ~expected.is_null().to_numpy())
     ref = expected.to_numpy()[valid]
     got = values[valid]
-    same = (got == ref) | (np.isnan(got) & np.isnan(ref))
+    same = ((got == ref) & (np.signbit(got) == np.signbit(ref))) | (np.isnan(got) & np.isnan(ref))
     assert same.all(), [
         n for n, s in zip(np.array(NUMBERS, dtype=object)[valid], same, strict=True) if not s
     ]
@@ -315,6 +364,8 @@ def test_guarded_int_cast_matches_polars(lo: int, hi: int, dtype: Any) -> None:
 
 
 DATES = [
+    "-2024-\n01-01",
+    "-2024-01-\n01",
     "2024-02-29",
     "2023-02-29",
     "2024-02-30",
@@ -343,6 +394,10 @@ DATES = [
     STRING_NULL,
 ]
 TIMES = [
+    "-2024-01-01\n12:00:00",
+    "2024-01-0112:\n00:00",
+    "-2024-01-0112:\n00:\n00",
+    "2024-01-011:\n00:00",
     "2024-02-29 23:59:59",
     "2024-02-29 24:00:00",
     "2024-02-29 23:60:00",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -133,6 +134,29 @@ def test_xgboost_early_stopping_uses_best_iteration() -> None:
     exports(est, X[:200], xgboost=True)
 
 
+def test_xgboost_accepts_a_numpy_nan_missing_marker() -> None:
+    est = xgb.XGBRegressor(n_estimators=10, missing=np.float32(np.nan)).fit(X, SIGNAL)
+    exports(est, X[:200], xgboost=True)
+
+
+@pytest.mark.parametrize(
+    ("make", "y"),
+    [
+        (lambda: xgb.XGBRegressor(n_estimators=5), -5.0 - np.abs(SIGNAL)),  # log(base) invalid
+        (lambda: xgb.XGBClassifier(n_estimators=5), Y_BIN),
+        (lambda: xgb.XGBRegressor(objective="reg:gamma", n_estimators=5), Y_POS),
+    ],
+    ids=["identity", "logit", "log"],
+)
+def test_xgboost_base_margin_is_computed_for_its_link_only(
+    make: Callable[[], Any], y: np.ndarray
+) -> None:
+    est = make().fit(X, y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        exports(est, X[:200], xgboost=True)
+
+
 def test_xgboost_rejections() -> None:
     cat = pd.DataFrame(
         {"c": pd.Categorical(RNG.choice(list("abc"), 300)), "x": RNG.normal(size=300)}
@@ -144,6 +168,11 @@ def test_xgboost_rejections() -> None:
     for booster in ("dart", "gblinear"):  # the JSON model stores dart as plain gbtree
         est = xgb.XGBRegressor(booster=booster, n_estimators=5, rate_drop=0.5).fit(X, SIGNAL)
         assert booster in skiln.check(est, X[:50]).errors[0].message
+    for dropout in ({"rate_drop": 0.3}, {"skip_drop": 0.5}, {"one_drop": 1}):
+        est = xgb.XGBRegressor(n_estimators=15, booster="gbtree", **dropout).fit(X, SIGNAL)
+        (error,) = skiln.check(est, X[:50]).errors
+        assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR
+        assert "dropout" in error.message and next(iter(dropout)) in error.message
     zero_missing = xgb.XGBRegressor(missing=0.0, n_estimators=5).fit(X, SIGNAL)
     assert "missing=0.0" in skiln.check(zero_missing, X[:50]).errors[0].message
     hinge = xgb.XGBClassifier(objective="binary:hinge", n_estimators=5).fit(X, Y_BIN)
@@ -217,6 +246,56 @@ def test_lightgbm_objectives_missing_types_and_links(case: str) -> None:
         )
     else:
         np.testing.assert_allclose(model.predict(probe), est.predict(probe), rtol=1e-12, atol=1e-12)
+
+
+LGBM_ZERO = float(np.float32(1e-35))  # LightGBM's kZeroThreshold
+ZERO_EDGES = [
+    -LGBM_ZERO,
+    0.0,
+    -0.0,
+    LGBM_ZERO,
+    float(np.nextafter(-LGBM_ZERO, -np.inf)),
+    float(np.nextafter(LGBM_ZERO, np.inf)),
+    -1e-36,
+    1e-36,
+    np.nan,
+]
+
+
+@pytest.mark.parametrize("objective", ["regression", "mape", "poisson", "gamma", "tweedie"])
+def test_lightgbm_snaps_near_zero_inputs_like_its_cpp_predictor(objective: str) -> None:
+    """LightGBM reads ``|x| <= 1e-35`` as 0.0 before ``x <= t``; zero splits sit at -1e-35."""
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(2000, 2))
+    x[::5, 0] = 0.0
+    y = np.exp(0.5 * x[:, 0] + (x[:, 0] > 0)) + rng.gamma(1.0, 0.1, 2000)
+    est = lgb.LGBMRegressor(objective=objective, n_estimators=20, verbose=-1).fit(x, y)
+    model = exports(est, x[:100])  # the white-box fuzzer probes x = -1e-35 itself
+    probe = np.zeros((len(ZERO_EDGES), 2))
+    probe[:, 0] = ZERO_EDGES
+    for dtype in (np.float64, np.float32):
+        np.testing.assert_allclose(
+            model.predict(probe.astype(dtype)), est.predict(probe.astype(dtype)), rtol=1e-12
+        )
+
+
+def test_lightgbm_nan_only_split_keeps_its_infinite_threshold() -> None:
+    """``dump_model()`` writes ``threshold=inf`` as 1e+300; +inf must stay on the value side."""
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(600, 3))
+    nan = rng.random(600) < 0.3
+    x[nan, 0] = np.nan
+    y = nan.astype(int) + (x[:, 1] > 0)
+    est = lgb.LGBMClassifier(
+        objective="multiclass", n_estimators=10, min_child_samples=5, verbose=-1
+    ).fit(x, y)
+    assert "inf" in est.booster_.model_to_string()
+    model = exports(est, x[:50])
+    probe = np.zeros((7, 3))
+    probe[:, 0] = [np.inf, -np.inf, 1e305, 1e300, -1e305, np.nan, 0.0]
+    np.testing.assert_allclose(
+        model.predict_proba(probe), est.predict_proba(probe), rtol=1e-12, atol=1e-15
+    )
 
 
 def test_lightgbm_rejections() -> None:
@@ -330,6 +409,17 @@ def test_table_vectorizer_text_encoders_are_rejected_by_column(encoder: Any) -> 
     assert "'notes'" in error.message and type(encoder).__name__ in error.message
     assert error.provenance is not None and "notes" in error.provenance.step_path
     assert "split-auto" in (error.fix_hint or "") and "cardinality" in (error.fix_hint or "")
+
+
+@pytest.mark.parametrize(
+    "est",
+    [skrub.TableVectorizer(), skrub.ApplyToCols(StandardScaler()), skrub.DatetimeEncoder()],
+    ids=lambda e: type(e).__name__,
+)
+def test_unfitted_skrub_steps_are_reported_not_raised(est: Any) -> None:
+    df, _ = _employees()
+    (error,) = skiln.check(est, df).errors
+    assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR and "not fitted" in error.message
 
 
 def test_apply_to_cols_descends_into_its_transformer() -> None:
