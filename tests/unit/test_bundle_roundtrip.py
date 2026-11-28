@@ -214,7 +214,8 @@ def test_cli_inspect(
     assert "integrity:  OK (sha256 verified for 2 artifact(s))" in out
     assert "opsets:     ai.onnx:21, ai.onnx.ml:5" in out
     assert cli_main(["inspect", str(bundle), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["task"] == "regression"
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["manifest"]["task"] == "regression" and summary["integrity"]["ok"]
     (bundle / "model.onnx").write_bytes(b"tampered")
     assert cli_main(["inspect", str(bundle)]) == 1
     assert "does not match" in capsys.readouterr().err

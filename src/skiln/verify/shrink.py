@@ -35,7 +35,7 @@ from skiln.verify.batch import (
     row_dict,
     take,
 )
-from skiln.verify.fuzz import quiet
+from skiln.verify.fuzz import quiet, rejects
 from skiln.verify.parity import Check, Failure, Output, compare, outputs
 
 MAX_CANDIDATE_ROWS = 5
@@ -75,7 +75,9 @@ class _Judge:
         try:
             with quiet():
                 expected = self.output.ref(self.pipeline, row)
-        except (ValueError, TypeError):
+        except Exception as exc:
+            if not rejects(exc):
+                raise
             return None
         try:
             with quiet():
@@ -93,10 +95,17 @@ class _Judge:
 
 
 def explain(
-    failure: Failure, pipeline: Any, model: PortableModel, sample: Any, atol: float, rtol: float
+    failure: Failure,
+    pipeline: Any,
+    model: PortableModel,
+    sample: Any,
+    atol: float,
+    rtol: float,
+    schema: InputSchema | None = None,
 ) -> Explanation:
-    """The shrunk one-row counterexample and the first diverging step for ``failure``."""
-    schema = model.manifest.input_schema
+    """The shrunk one-row counterexample and the first diverging step for ``failure``
+    (``schema``: of the raw input, default the graph's)."""
+    schema = schema or model.manifest.input_schema
     judge = _Judge(pipeline, model, failure.output, atol, rtol)
     batch, check = failure.batch, failure.check
     candidates = list(check.mismatched_rows[:MAX_CANDIDATE_ROWS]) or [0]
@@ -175,10 +184,11 @@ def _same(a: Any, b: Any) -> bool:
 def _first_failing_step(
     pipeline: Any, model: PortableModel, row: Any, sample: Any, atol: float, rtol: float
 ) -> tuple[Provenance | None, str | None]:
+    target = model.manifest.target
+    if target == "split-auto":  # bisect against the tier the suffix was compiled to
+        target = "onnx-strict"
     try:
-        return _Bisector(model.manifest.target, model.manifest.precision, atol, rtol).run(
-            pipeline, row, sample
-        )
+        return _Bisector(target, model.manifest.precision, atol, rtol).run(pipeline, row, sample)
     except Exception as exc:  # recompiling arbitrary prefixes must never break reporting
         return None, f"bisection stopped: {type(exc).__name__}: {exc}"
 

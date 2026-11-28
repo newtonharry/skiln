@@ -53,6 +53,7 @@ LEAD = 6
 its column budget over NaN, out-of-range, infinite and zero probes instead of spending it
 all on NaN."""
 WHITE_BOX_BUDGET = 56
+BOUNDARY_BUDGET = 48
 MAX_BASE_ROWS = 32
 EPS = 1e-12
 UNSEEN = "__skiln_unseen__"
@@ -636,7 +637,7 @@ def _xgb_splits(est: Any) -> list[tuple[float, int, float]]:
 
 
 def _lgbm_splits(est: Any) -> list[tuple[float, int, float]]:
-    from skiln.frontends.trees import LGBM_ZERO, lgbm_model
+    from skiln.frontends.trees import LGBM_ZERO, lgbm_model, lgbm_threshold
 
     out: list[tuple[float, int, float]] = []
     for info in lgbm_model(est)["tree_info"]:
@@ -650,9 +651,12 @@ def _lgbm_splits(est: Any) -> list[tuple[float, int, float]]:
             if node.get("decision_type") == "<=":
                 share = float(node.get("internal_count", 0)) / total
                 feature = int(node["split_feature"])
-                out.append((share, feature, float(node["threshold"])))
+                t = float(node["threshold"])
+                out.append((share, feature, t))
                 if node.get("missing_type") == "Zero":  # |x| <= 1e-35 counts as missing
                     out += [(share, feature, LGBM_ZERO), (share, feature, -LGBM_ZERO)]
+                elif lgbm_threshold(t) != t:  # the adjusted boundary the graph compares to
+                    out.append((share, feature, lgbm_threshold(t)))
             stack += [node["left_child"], node["right_child"]]
     return out
 
@@ -690,8 +694,17 @@ def _trees(est: Any, in_map: FeatureMap, h: _Harvest) -> None:
 # ============================================================================ batch
 
 
-def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEED) -> FuzzBatch:
-    """The adversarial batch for ``pipeline`` (deterministic for a given ``seed``)."""
+def generate(
+    pipeline: Any,
+    sample: Any,
+    schema: InputSchema,
+    *,
+    seed: int = SEED,
+    boundary: Any = None,
+) -> FuzzBatch:
+    """The adversarial batch for ``pipeline`` (deterministic for a given ``seed``).
+
+    ``boundary`` (a ``runtime.boundary.Boundary``) adds probes aimed at its ops."""
     n_sample = n_rows(sample)
     if n_sample == 0:  # infer_schema rejects empty samples; nothing to perturb
         return FuzzBatch(take(sample, []), [])
@@ -711,6 +724,8 @@ def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEE
         white_box_error = f"{type(exc).__name__}: {exc}"
     probes = _round_robin(column_sources, COLUMN_BUDGET)
     probes += _round_robin(harvest.sources, WHITE_BOX_BUDGET)
+    if boundary is not None:
+        probes += _round_robin(_boundary_probes(boundary, schema, columns), BOUNDARY_BUDGET)
 
     rows: list[list[Any]] = []
     kinds: list[str] = []
@@ -724,6 +739,103 @@ def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEE
         kinds.append(kind)
     batch, kept = build(sample, schema, rows)
     return FuzzBatch(batch, [kinds[i] for i in kept], white_box_error)
+
+
+_TRICKY_STRINGS = (
+    "  \u00c4\u03a3 \U0001f600 a-b  ",  # Unicode, emoji, internal and edge spaces
+    "\u00a0\t \u3000",  # non-ASCII whitespace only
+    "\u039f\u0394\u039f\u03a3",  # final sigma
+    "a.b*c$1(x)[y]",  # regex metacharacters
+    "\u0130stanbul \u00df \ufb00",  # multi-character case mappings
+    " ",
+)
+_PROBE_DATES = (
+    _dt.datetime(2020, 2, 29, 13, 5, 9),
+    _dt.datetime(1969, 12, 31, 23, 59, 59),
+    _dt.datetime(2000, 1, 1, 0, 0, 0),
+    _dt.datetime(1999, 12, 31, 12, 0, 0),
+    _dt.datetime(2021, 4, 30, 1, 30, 0),
+)
+
+
+def _boundary_probes(
+    boundary: Any, schema: InputSchema, columns: list[_Column]
+) -> list[list[Probe]]:
+    """Probes for the raw columns ``boundary`` reads: tricky Unicode strings, the literal
+    replace patterns, dates rendered in each strptime format (plus invalid and padded
+    variants) and wall times next to each time zone's DST transitions."""
+    index = {name: j for j, name in enumerate(schema.names)}
+    out: list[list[Probe]] = []
+    for spec in boundary.outputs:
+        j = index[spec.source]
+        col = columns[j]
+        probes: list[Probe] = []
+        if col.kind == "s":
+            probes += [Probe(j, v, "boundary_unicode") for v in _TRICKY_STRINGS]
+            for op in spec.ops:
+                if op["op"] == "replace" and op["pattern"]:
+                    pat = op["pattern"]
+                    probes += [Probe(j, v, "boundary_pattern") for v in (pat, f"x{pat}{pat}y")]
+                elif op["op"] == "strptime":
+                    probes += [Probe(j, v, "boundary_date") for v in _date_strings(op)]
+        elif col.kind == "t":
+            zones = [op["time_zone"] for op in spec.ops if op.get("time_zone") not in (None, "UTC")]
+            tz = getattr(
+                next((v for v in col.values if hasattr(v, "tzinfo")), None), "tzinfo", None
+            )
+            for zone in zones:
+                probes += [Probe(j, v, "boundary_dst") for v in _dst_walls(zone, tz)]
+        out.append(_dedupe(probes))
+    return out
+
+
+def _date_strings(op: dict[str, Any]) -> list[str]:
+    """Dates rendered in a strptime format: valid ones, a day past the month's end, padded
+    and re-cased variants, and the DST edges of its time zone."""
+    fmt = op["format"].replace("%.f", ".%f").replace("%.3f", ".%f").replace("%.6f", ".%f")
+    fmt = fmt.replace("%.9f", ".%f").replace("%3f", "%f").replace("%6f", "%f").replace("%9f", "%f")
+    dates = list(_PROBE_DATES)
+    if op["time_zone"] not in (None, "UTC"):
+        dates += _dst_walls(op["time_zone"], None)
+    out: list[str] = []
+    for d in dates:
+        try:
+            text = d.strftime(fmt)
+        except ValueError:
+            continue
+        out += [text, f" {text}", f"{text} ", text.upper(), text.lower()]
+    try:
+        april = _dt.datetime(2021, 4, 30).strftime(fmt)
+        out.append(april.replace("30", "31", 1))  # 31 April
+        out.append(_dt.datetime(2021, 2, 28).strftime(fmt).replace("28", "29", 1))
+    except ValueError:
+        pass
+    return out
+
+
+def _dst_walls(zone: str, tz: Any) -> list[_dt.datetime]:
+    """Wall-clock times inside and next to ``zone``'s 2020 DST gaps and folds (naive, or in
+    the column's own ``tz``)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        info = ZoneInfo(zone)
+    except Exception:  # an unknown zone: the boundary spec rejects it anyway
+        return []
+    out: list[_dt.datetime] = []
+    utc = _dt.datetime(2020, 1, 1, tzinfo=_dt.UTC)
+    previous = utc.astimezone(info).utcoffset()
+    for hour in range(0, 366 * 24, 1):
+        t = utc + _dt.timedelta(hours=hour)
+        offset = t.astimezone(info).utcoffset()
+        if offset != previous:
+            wall = t.astimezone(info).replace(tzinfo=None)
+            for delta in (-90, -30, 0, 30, 90):
+                out.append(wall + _dt.timedelta(minutes=delta))
+            previous = offset
+    if tz is not None:
+        out = [w.replace(tzinfo=_dt.UTC).astimezone(tz) for w in out]
+    return out[:20]
 
 
 def _structural(base: list[Any], columns: list[_Column]) -> list[tuple[list[Any], str]]:
@@ -747,16 +859,27 @@ def _structural(base: list[Any], columns: list[_Column]) -> list[tuple[list[Any]
     return out
 
 
+def rejects(exc: BaseException) -> bool:
+    """An exception by which the source pipeline rejects an input: ``ValueError`` /
+    ``TypeError`` (scikit-learn, pandas, NumPy) or a Polars error (e.g. ``str.strptime(
+    strict=True)`` on an unparseable string, an ambiguous local time)."""
+    if isinstance(exc, ValueError | TypeError):
+        return True
+    return any(c.__module__.startswith("polars") for c in type(exc).__mro__)
+
+
 def in_domain(run: Callable[[Any], Any], batch: Any) -> list[int]:
-    """Rows of ``batch`` the fitted pipeline accepts (``run`` raises ValueError/TypeError
-    on the others). Tries the whole batch first, then halves of rejected batches."""
+    """Rows of ``batch`` the fitted pipeline accepts (``run`` raises on the others, see
+    ``rejects``). Tries the whole batch first, then halves of rejected batches."""
 
     def accepted(rows: list[int]) -> list[int]:
         try:
             with quiet():
                 run(take(batch, rows))
             return rows
-        except (ValueError, TypeError):
+        except Exception as exc:
+            if not rejects(exc):
+                raise
             if len(rows) == 1:
                 return []
             mid = len(rows) // 2

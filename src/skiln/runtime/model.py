@@ -6,9 +6,14 @@ typing so serving never imports polars or pandas.
 
 Graph I/O conventions (fixed by manifest schema 1.0):
 
-- inputs follow ``InputSchema`` (one 1-D input per column, or a single 2-D ``ndarray``);
+- inputs follow ``InputSchema`` (one 1-D input per column, or a single 2-D ``ndarray``),
+  plus one input per ``boundary.json`` output (onnx-boundary bundles);
 - outputs are named by task: ``prediction`` (regression), ``label`` + ``probabilities``
   (classification), ``transformed`` (transform).
+
+A split-auto bundle's ``prefix.pkl`` (its SHA-256 verified first) is the only thing that
+loads more: unpickling it imports whatever its fitted steps need (scikit-learn, pandas,
+...). No other bundle is ever unpickled (NumPy imports the ``pickle`` module itself).
 """
 
 from __future__ import annotations
@@ -54,7 +59,12 @@ class InputValidationError(ValueError):
 
 
 class PortableModel:
-    """A verified ONNX graph and its manifest. Build with ``skiln.export``/``skiln.load``."""
+    """A verified ONNX graph and its manifest. Build with ``skiln.export``/``skiln.load``.
+
+    ``boundary_json`` (onnx-boundary) computes extra graph inputs from raw columns before
+    inference; ``prefix`` (split-auto, pickled bytes) is the fitted pipeline prefix run on
+    the raw input first, its output being what the graph's ``InputSchema`` describes.
+    """
 
     def __init__(
         self,
@@ -63,18 +73,29 @@ class PortableModel:
         parity_report: dict[str, Any] | None = None,
         *,
         providers: Sequence[str] = ("CPUExecutionProvider",),
+        boundary_json: str | None = None,
+        prefix: bytes | None = None,
     ) -> None:
         self.onnx_bytes = onnx_bytes
         self.manifest = manifest
         self.parity_report = parity_report
         self.providers = tuple(providers)
+        self.boundary_json = boundary_json
+        self.boundary: Any = None if boundary_json is None else _boundary(boundary_json, manifest)
+        self.prefix_bytes = prefix
+        self.prefix: Any = None if prefix is None else _unpickle(prefix)
         self._session: Any = None
 
     def __repr__(self) -> str:
         m = self.manifest
+        extra = ""
+        if self.boundary is not None:
+            extra += f", boundary_outputs={len(self.boundary.outputs)}"
+        if self.prefix is not None:
+            extra += f", prefix_steps={len(_steps(self.prefix))}"
         return (
             f"PortableModel(task={m.task!r}, target={m.target!r}, precision={m.precision!r}, "
-            f"inputs={len(m.input_schema.columns)}, onnx_bytes={len(self.onnx_bytes)})"
+            f"inputs={len(m.input_schema.columns)}, onnx_bytes={len(self.onnx_bytes)}{extra})"
         )
 
     # ------------------------------------------------------------------ inference
@@ -86,11 +107,14 @@ class PortableModel:
             session = ort.InferenceSession(self.onnx_bytes, providers=list(self.providers))
             schema = self.manifest.input_schema
             got = sorted(i.name for i in session.get_inputs())
-            mismatch = len(got) != 1 if schema.kind == "ndarray" else got != sorted(schema.names)
+            extra = self.boundary.output_names if self.boundary is not None else ()
+            expected = sorted((*schema.names, *extra))
+            mismatch = len(got) != 1 if schema.kind == "ndarray" else got != expected
             if mismatch:
                 raise BundleIntegrityError(
                     f"graph inputs {got} do not match the manifest {schema.kind} input schema "
                     f"{list(schema.names)}"
+                    + (f" plus boundary outputs {list(extra)}" if extra else "")
                 )
             outputs = sorted(o.name for o in session.get_outputs())
             expected = sorted(TASK_OUTPUTS[self.manifest.task])
@@ -126,7 +150,27 @@ class PortableModel:
             raise TypeError(f"transform needs a transform bundle, not {self.manifest.task}")
         return self._run(X, TRANSFORMED)
 
+    def run_outputs(self, X: Any) -> dict[str, np.ndarray[Any, Any]]:
+        """Every graph output for ``X`` (``prediction``; ``label`` + ``probabilities``;
+        ``transformed``), as ONNX Runtime returns them."""
+        if self.prefix is not None:
+            X = run_prefix(self.prefix, X)
+        names = list(TASK_OUTPUTS[self.manifest.task])
+        results = self.session.run(names, self._feeds(X))
+        return {name: np.asarray(r) for name, r in zip(names, results, strict=True)}
+
+    def graph_inputs(self, X: Any) -> dict[str, np.ndarray[Any, Any]]:
+        """``X`` (after the split-auto prefix) as the coerced input-schema columns, before any
+        boundary step: what an external runner receives (``skiln verify --runner``)."""
+        if self.prefix is not None:
+            X = run_prefix(self.prefix, X)
+        schema = self.manifest.input_schema
+        columns = _columns(X, schema.columns)
+        return {c.name: _coerce(columns[c.name], c) for c in schema.columns}
+
     def _run(self, X: Any, output: str) -> np.ndarray[Any, Any]:
+        if self.prefix is not None:
+            X = run_prefix(self.prefix, X)
         feeds = self._feeds(X)
         (result,) = self.session.run([output], feeds)
         return np.asarray(result)
@@ -138,6 +182,13 @@ class PortableModel:
         lengths = {name: len(values) for name, values in coerced.items()}
         if len(set(lengths.values())) > 1:
             raise InputValidationError(f"input columns must all have the same length: {lengths}")
+        if self.boundary is not None:
+            from skiln.runtime.boundary import BoundaryInputError
+
+            try:
+                return {**coerced, **self.boundary.run(coerced)}
+            except BoundaryInputError as exc:
+                raise InputValidationError(str(exc)) from exc
         if schema.kind == "dataframe":
             return coerced
         (input_name,) = (i.name for i in self.session.get_inputs())
@@ -146,17 +197,92 @@ class PortableModel:
     # ------------------------------------------------------------------ persistence
 
     def save(self, path: str | os.PathLike[str]) -> Path:
-        """Atomically write ``model.onnx``, ``manifest.json`` (+ ``parity_report.json``)."""
-        self.manifest = write_bundle(path, self.onnx_bytes, self.manifest, self.parity_report)
+        """Atomically write ``model.onnx``, ``manifest.json`` (+ ``parity_report.json``,
+        ``boundary.json``, ``prefix.pkl``)."""
+        self.manifest = write_bundle(
+            path,
+            self.onnx_bytes,
+            self.manifest,
+            self.parity_report,
+            boundary_json=self.boundary_json,
+            prefix=self.prefix_bytes,
+        )
         return Path(path)
 
 
 def load_bundle(
     path: str | os.PathLike[str], *, providers: Sequence[str] = ("CPUExecutionProvider",)
 ) -> PortableModel:
-    """Load a bundle, verifying schema version and every artifact's size and SHA-256."""
-    onnx_bytes, manifest, parity = read_bundle(path)
-    return PortableModel(onnx_bytes, manifest, parity, providers=providers)
+    """Load a bundle, verifying schema version and every artifact's size and SHA-256.
+
+    ``prefix.pkl`` is unpickled only after its SHA-256 matched the manifest.
+    """
+    files = read_bundle(path)
+    return PortableModel(
+        files.onnx_bytes,
+        files.manifest,
+        files.parity_report,
+        providers=providers,
+        boundary_json=files.boundary_json,
+        prefix=files.prefix,
+    )
+
+
+def _boundary(text: str, manifest: BundleManifest) -> Any:
+    """Parse ``boundary.json`` and check its raw inputs against the input schema."""
+    from skiln.runtime.boundary import Boundary, BoundaryError
+
+    try:
+        boundary = Boundary.from_json(text)
+    except BoundaryError as exc:
+        raise BundleIntegrityError(f"invalid boundary.json: {exc}") from exc
+    columns = {c.name: c for c in manifest.input_schema.columns}
+    for name, vtype in boundary.inputs.items():
+        col = columns.get(name)
+        if vtype.kind == "string":
+            expected = col is not None and col.dtype is DType.STRING
+        elif vtype.kind == "date":
+            expected = col is not None and col.temporal == "date"
+        elif vtype.kind == "datetime" and col is not None and col.temporal is not None:
+            unit, tz = parse_temporal(col.temporal)
+            expected = (unit, tz) == (vtype.unit, vtype.time_zone)
+        else:
+            expected = False
+        if not expected or manifest.input_schema.kind != "dataframe":
+            raise BundleIntegrityError(
+                f"boundary.json reads input {name!r} as {vtype.to_dict()}, which the manifest "
+                "input schema does not declare"
+            )
+    return boundary
+
+
+def _unpickle(data: bytes) -> Any:
+    import pickle
+
+    try:
+        return pickle.loads(data)
+    except Exception as exc:  # a missing module or a changed library version
+        raise BundleIntegrityError(
+            f"prefix.pkl cannot be unpickled ({type(exc).__name__}: {exc}); install the "
+            "libraries (and versions) the pipeline prefix was fitted with"
+        ) from exc
+
+
+def _steps(prefix: Any) -> list[Any]:
+    steps = getattr(prefix, "steps", None)
+    if steps is None:
+        raise BundleIntegrityError("prefix.pkl must hold a fitted Pipeline prefix")
+    return [s for _, s in steps if not (s is None or (isinstance(s, str) and s == "passthrough"))]
+
+
+def run_prefix(prefix: Any, X: Any) -> Any:
+    """``X`` through each step of a fitted pipeline prefix (``transform`` step by step, so a
+    stateless custom last step works), as a dense table."""
+    for step in _steps(prefix):
+        X = step.transform(X)
+    if hasattr(X, "toarray"):  # a SciPy sparse matrix (duck-typed: serving never imports it)
+        X = X.toarray()
+    return X
 
 
 # --------------------------------------------------------------------------- input coercion
@@ -309,6 +435,7 @@ _TICK_NS = {
 }
 """Nanoseconds per ``datetime64`` tick unit (months and years have no fixed length)."""
 _EPOCH = _dt.datetime(1970, 1, 1)
+_EPOCH_UTC = _dt.datetime(1970, 1, 1, tzinfo=_dt.UTC)
 
 
 def _coerce_temporal(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
@@ -358,10 +485,9 @@ def _ticks(v: Any, col: ColumnSchema) -> tuple[int, str]:
         if unit not in _TICK_NS:  # months / years: whole days
             unit, count, v = "D", 1, v.astype("datetime64[D]")
         return int(v.astype(np.int64)) * count, unit
-    if isinstance(v, _dt.datetime):
-        if v.tzinfo is not None:
-            v = v.astimezone(_dt.UTC).replace(tzinfo=None)
-        return (v - _EPOCH) // _dt.timedelta(microseconds=1), "us"
+    if isinstance(v, _dt.datetime):  # aware - aware is exact (astimezone overflows at 1/9999)
+        epoch = _EPOCH_UTC if v.tzinfo is not None else _EPOCH
+        return (v - epoch) // _dt.timedelta(microseconds=1), "us"
     if isinstance(v, _dt.date):
         return (v - _EPOCH.date()).days, "D"
     raise InputValidationError(

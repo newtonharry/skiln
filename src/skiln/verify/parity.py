@@ -31,7 +31,7 @@ import numpy as np
 
 from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, Severity
 from skiln.ir.schema import is_pandas, is_polars
-from skiln.ir.types import Provenance
+from skiln.ir.types import InputSchema, Provenance
 from skiln.runtime.model import PortableModel
 from skiln.verify.batch import head, n_rows, take
 from skiln.verify.fuzz import generate, in_domain, quiet
@@ -227,13 +227,23 @@ def verify(
     mode: str,
     atol: float,
     rtol: float,
+    schema: InputSchema | None = None,
 ) -> tuple[dict[str, Any], list[Diagnostic]]:
-    """Run every parity check; returns the JSON-safe report and SKL007 diagnostics."""
-    from skiln.verify.shrink import crashing_row, explain
+    """Run every parity check; returns the JSON-safe report and SKL007 diagnostics.
+
+    ``schema`` describes the raw input ``sample`` (default: the graph's input schema).
+    A split-auto model feeds its graph the prefix's output, so its raw schema is passed
+    here; with none (a raw table skiln cannot describe) only the sample and its first row
+    are checked.
+    """
+    from skiln.verify.shrink import Explanation, crashing_row, explain
 
     task = model.manifest.task
-    schema = model.manifest.input_schema
-    if schema.kind == "dataframe":  # extra / reordered columns, as infer_schema accepts them
+    opaque = schema is None and model.prefix is not None
+    schema = schema or model.manifest.input_schema
+    if opaque:
+        mode = "sample"
+    elif schema.kind == "dataframe":  # extra / reordered columns, as infer_schema accepts them
         cols = list(schema.names)
         sample = sample[cols] if is_pandas(sample) else sample.select(cols)
     if is_polars(sample):
@@ -244,7 +254,7 @@ def verify(
     fuzz_kinds: dict[str, int] = {}
     white_box_error = None
     if mode == "adversarial":
-        fuzz = generate(pipeline, sample, schema)
+        fuzz = generate(pipeline, sample, schema, boundary=model.boundary)
         fuzz_generated = fuzz.n_rows
         white_box_error = fuzz.white_box_error
 
@@ -282,7 +292,7 @@ def verify(
                 with guard():
                     actual = out.run(model, batch)
             except Exception as exc:
-                row = crashing_row(model, out, batch, schema)
+                row = None if opaque else crashing_row(model, out, batch, schema)
                 diagnostics.append(_crashed(name, "the compiled model", exc, row))
                 continue
             check = compare(name, expected, actual, out.discrete, atol, rtol)
@@ -296,11 +306,12 @@ def verify(
                 if c.name.startswith(f"{batch_name}."):
                     checks[i] = dataclasses.replace(c, near_tie_rows=ties)
     if failures:
-        diagnostics.append(
-            _failure(
-                failures, explain(failures[0], pipeline, model, sample, atol, rtol), atol, rtol
-            )
+        explained = (
+            Explanation(None, {"note": "the raw input schema is unknown: not shrunk"})
+            if opaque
+            else explain(failures[0], pipeline, model, sample, atol, rtol, schema)
         )
+        diagnostics.append(_failure(failures, explained, atol, rtol))
     passed = all(c.passed for c in checks) and not diagnostics
     if white_box_error is not None:
         diagnostics.append(

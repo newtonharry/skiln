@@ -9,11 +9,14 @@ export is checked for parity against the source pipeline, and anything that cann
 compiled faithfully is reported with the pipeline step it came from and a fix hint.
 The resulting bundle is served with nothing but `onnxruntime` and `numpy`.
 
-> **Status: pre-alpha (Milestone 3).** `skiln.check` and `skiln.export` compile the
+> **Status: pre-alpha (Milestone 4).** `skiln.check` and `skiln.export` compile the
 > scikit-learn steps, Polars feature steps, XGBoost / LightGBM models and skrub
 > containers listed below, and verify parity on the sample, a single row and
 > adversarial probe rows; a failure is shrunk to one row and the first diverging
-> pipeline step. The `skiln check`/`export`/`verify` CLI commands are not wired up yet.
+> pipeline step. Two escape hatches handle what one graph cannot hold:
+> `target="onnx-boundary"` (string / date / time-zone ingress before the graph) and
+> `target="split-auto"` (a Python prefix, then the longest pure-ONNX suffix). The
+> `skiln check` / `export` / `verify` / `inspect` CLI wraps the same API.
 
 ## API preview
 
@@ -63,6 +66,7 @@ skiln.export(pipe.fit(train_df, y), train_df, to="bundles/trip_v1")
 ```
 
 ```console
+$ skiln export pipe.joblib --sample train.parquet -o bundles/price_v1
 $ skiln inspect bundles/price_v1
 bundle:     bundles/price_v1
 integrity:  OK (sha256 verified for 2 artifact(s))
@@ -144,7 +148,13 @@ price_v1/
   model.onnx            standard ONNX graph
   manifest.json         schema 1.0: I/O schema, opsets, target, SHA-256 + size per file
   parity_report.json    verification evidence (optional)
+  boundary.json         onnx-boundary: ingress steps run before the graph
+  prefix.pkl            split-auto: the fitted pipeline prefix run before the graph
 ```
+
+A manifest that declares boundary steps (`metadata.boundary`) or a split prefix
+(`metadata.split`) must list `boundary.json` / `prefix.pkl` among its hashed artifacts;
+a missing, unlisted or modified file raises `BundleIntegrityError`.
 
 Bundles are written atomically. `load` rejects a bundle whose files have been
 tampered with or truncated, are symlinks, or whose manifest uses an unknown schema
@@ -203,8 +213,10 @@ Rejected, with the plan node, the output column and a fix hint:
   `group_by`, `.over()`, aggregations such as `mean`/`sum`/`std`/`median`, `shift`,
   `diff`, `cum_*`, `rank`, forward fill, non-left joins, duplicate right keys): `SKL003`;
 - dynamic joins, non-UTC time zones and unknown ops: `SKL002`;
-- string mutations ONNX cannot express (`str.slice`, `str.replace_all`, a normalisation
-  that no bounded vocabulary consumes): `SKL005`;
+- string mutations ONNX cannot express (`str.slice`, `str.replace_all`, `str.len_chars`,
+  a normalisation that no bounded vocabulary consumes), `str.strptime` formats other than
+  the ISO ones above, and non-UTC time zones: `SKL005`, compiled by
+  `target="onnx-boundary"` (see Targets);
 - a custom step that receives pandas or NumPy data: `SKL001`, pointing to Polars.
 
 ## XGBoost, LightGBM and skrub
@@ -252,11 +264,112 @@ descends into its transformers. Text encoders (`StringEncoder`, `GapEncoder`,
 
 ## Targets
 
-| Target | Meaning |
+| Target | Meaning | Serving needs |
+| --- | --- | --- |
+| `onnx-strict` | The entire pipeline runs inside one ONNX graph, standard ops only (the `ai.onnx` 20 string ops `StringSplit`, `RegexFullMatch` and `StringConcat` included). | `onnxruntime`, `numpy` |
+| `onnx-boundary` | Like `onnx-strict`, plus ingress chains on raw string / datetime columns lifted into a declarative `boundary.json` that runs before the graph. | `onnxruntime`, `numpy` (the executor is standard library + NumPy) |
+| `split-auto` | The earliest cut `k` such that `pipe[k:]` compiles to `onnx-strict`; `pipe[:k]` is pickled and runs in Python first. | `onnxruntime`, `numpy`, plus whatever the prefix needs (scikit-learn, pandas, ...) |
+
+Steps neither ONNX tier can express fail closed with the step that blocks them and a
+hint: `map_elements` / `map_batches` (`SKL004`), batch operations such as
+`pl.col("x").mean()` or `.over()` (`SKL003`), raw pandas transformers and text encoders
+(`SKL001`), and boundary ops whose input is not a chain on one raw column (`SKL005`) all
+point to `target="split-auto"`.
+
+### onnx-boundary
+
+Every string or datetime column that is a pure function of one raw input column carries
+the chain of boundary ops computing it. When the Polars reader meets an op ONNX cannot
+express, the whole chain is lifted: it becomes one extra graph input
+(`skiln:boundary/<i>`) computed from the raw column by `boundary.json`, and the rest of
+the step keeps compiling to ONNX on top of it. A later boundary op extends the chain (the
+earlier input is dropped), so each input is a maximal ingress chain, e.g.
+`strip_chars -> to_lowercase -> replace -> slice`. Ops `onnx-strict` already compiles stay
+in the graph (a normalisation feeding an encoder is still a `RegexFullMatch`).
+`skiln.check` lists each boundary step as an `INFO` diagnostic and in
+`report.details["boundary"]`.
+
+| Boundary op | Polars |
 | --- | --- |
-| `onnx-strict` | The entire pipeline runs inside one ONNX graph, standard ops only (the `ai.onnx` 20 string ops `StringSplit`, `RegexFullMatch` and `StringConcat` included). |
-| `onnx-boundary` | Reserved for string ingress at the graph boundary (e.g. `str.slice`). Not implemented yet: it compiles the same graphs as `onnx-strict`. |
-| `split-auto` | Reserved for splitting a pipeline into ONNX and pre-processing stages. Not implemented yet. |
+| `slice`, `head`, `tail` | `str.slice(offset, length)` (negative offsets, Unicode code points), `str.head`, `str.tail` |
+| `replace` | `str.replace(..., n=)` / `str.replace_all`, literal or regex: a Rust-regex subset executed exactly (literals, `.`, classes, `\d`, `\s`, anchors, groups, alternation, greedy and lazy quantifiers, `$1` / `${1}` references, Rust's empty-match rules); `\w`, `\b`, inline flags, named groups and Unicode classes are rejected (`SKL005`) |
+| `strip_chars` | `str.strip_chars` / `_start` / `_end` (Unicode `White_Space` or given characters; internal spaces kept) |
+| `to_lowercase`, `to_uppercase` | full Unicode 16 case mapping with final sigma, as Polars 1.44 |
+| `len_chars`, `fill_null` | `str.len_chars()`, `fill_null("...")` on a string chain |
+| `strptime` | `str.strptime` / `to_date` / `to_datetime` with chrono formats built from `%Y %y %m %d %e %j %H %k %I %l %M %S %f %.f %.3f %.6f %.9f %3f %6f %9f %p %P %b %h %B %T %D %F %R` (Polars' fixed-width fast path and chrono's grammar reproduced, `strict=True` raising, `time_zone=` with `ambiguous=`) |
+| `replace_time_zone`, `convert_time_zone`, `field`, `date` | `.dt.replace_time_zone` (`ambiguous`, `non_existent`), `.dt.convert_time_zone`, and `.dt.year/month/day/hour/minute/second/weekday/ordinal_day/date` in a non-UTC zone (stdlib `zoneinfo`) |
+
+`None` and `""` stay distinct across the boundary: string nulls travel as the reserved
+token, integer and datetime nulls as `INT64_MIN`. `boundary.json` is versioned,
+deterministic (sorted keys) and validated by
+`skiln.runtime.boundary.BOUNDARY_JSON_SCHEMA_V1`, so a non-Python runtime can implement
+it:
+
+```json
+{"boundary_version": "1.0", "string_null": "\u001fskiln:null\u001f",
+ "int_null": -9223372036854775808,
+ "inputs": [{"name": "city", "type": "string"}],
+ "outputs": [{"name": "skiln:boundary/1", "source": "city", "type": "string",
+              "ops": [{"op": "strip_chars", "side": "both", "characters": null},
+                      {"op": "to_lowercase"},
+                      {"op": "replace", "pattern": "-+", "value": " ",
+                       "literal": false, "n": -1},
+                      {"op": "slice", "offset": 0, "length": 4}]}]}
+```
+
+`verify="adversarial"` fuzzes the composed `boundary -> ONNX` model with extra probes on
+the boundary's columns: Unicode / emoji / non-ASCII whitespace strings, the replace
+patterns, dates rendered in each `strptime` format (plus padded, re-cased and invalid
+ones such as 31 April) and wall times next to each zone's DST transitions.
+
+### split-auto
+
+```python
+model = skiln.export(pipe, X_sample, target="split-auto")
+model.manifest.metadata["split"]
+# {"cut": 1, "prefix_steps": [{"name": "features", "type": "PandasFeatures",
+#   "reason": "ERROR SKL001 custom step ... receives pandas/NumPy data ..."}],
+#  "suffix_steps": [...], "handoff_kind": "pandas", "handoff_schema": {...},
+#  "input_schema": {...}, "output_schema": {...}, "onnx": {"nodes": 10, "bytes": 1034},
+#  "scorecard": {"steps_total": 3, "steps_onnx": 2, "steps_python": 1, ...}}
+```
+
+The cut is searched from the front of a `Pipeline` (also inside a
+`TransformedTargetRegressor`), compiling each suffix on `pipe[:k].transform(sample)`
+(pandas, Polars, NumPy or sparse handoffs; sparse is densified). `k = 0` is a plain ONNX
+bundle with no `prefix.pkl`. If not even the final step compiles, `SKL010` says why. The
+prefix is pickled with the standard library into `prefix.pkl`; its SHA-256 is pinned in
+the manifest and checked before unpickling, and only a split-auto bundle ever unpickles
+anything. Parity is verified on the composed `prefix -> ONNX` model against the original
+pipeline (sample, `N = 1`, fuzzed rows and odd batches).
+
+## Command line
+
+```console
+skiln check   MODEL --sample SAMPLE [--target T] [--precision P] [--verify V]
+              [--atol A] [--rtol R] [--json]
+skiln export  MODEL --sample SAMPLE -o OUT_DIR [same options]
+skiln verify  BUNDLE [--model MODEL --sample SAMPLE] [--runner EXE] [--atol A]
+              [--rtol R] [--json]
+skiln inspect BUNDLE [--json]
+```
+
+`MODEL` is a pickled fitted pipeline (`.joblib`, `.pkl`, `.pickle`); `SAMPLE` is
+`.parquet` / `.csv` (pandas, or Polars with `--frame polars`), `.npy`, `.npz` (one array)
+or `.pkl`. Exit status: 0 OK, 1 not portable or verification failed, 2 bad input.
+`skiln verify` checks the bundle's hashes and manifest, runs the ONNX checker and opens an
+ONNX Runtime session; with `--model` and `--sample` it re-runs adversarial parity against
+the source pipeline. `skiln inspect` imports only the serving runtime.
+
+With `--runner EXE --sample SAMPLE`, `skiln verify` checks an external runtime (say a Rust
+`ort` loader) against `skiln.load`. It runs
+`EXE --bundle BUNDLE --input INPUT.npz --output OUTPUT.npz`. `INPUT.npz` holds one array
+per input-schema column (key `c<i>` for `manifest.input_schema.columns[i]`, after a
+split-auto prefix): numbers in their schema dtype, strings as Unicode arrays with
+`string_null` for null, datetimes as int64 epochs with `INT64_MIN` for null. The runner
+computes the `boundary.json` outputs itself, runs `model.onnx` and writes every graph
+output (`prediction`; `label` + `probabilities`; `transformed`) to `OUTPUT.npz`. Labels
+must match exactly, numbers within `--atol` / `--rtol`.
 
 ## Install and develop
 
@@ -268,7 +381,8 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy src && uv run
 Extras: `polars`, `xgb`, `lgbm`, `skrub`, `all`. Design decisions are recorded in
 [`docs/adr/`](docs/adr/): the emitter (raw `onnx.helper`) in
 [ADR 0001](docs/adr/0001-onnx-emitter.md), reading Polars plans in
-[ADR 0002](docs/adr/0002-polars-plan-reader.md). `uv run spikes/remez_atan.py`
+[ADR 0002](docs/adr/0002-polars-plan-reader.md), the two escape hatches in
+[ADR 0003](docs/adr/0003-boundary-and-split.md). `uv run spikes/remez_atan.py`
 re-derives the float64 atan kernel coefficients.
 
 ## License

@@ -33,9 +33,17 @@ out of range; ``dt.*`` fields on naive/UTC datetimes; ``total_*`` truncate.
 ``map_batches``: ``SKL004``); anything whose row output depends on other rows
 (``filter``, ``sort``, ``unique``, ``group_by``, ``.over()``, aggregations, ``shift``,
 ``diff``, cumulative ops, ``rank``, forward/backward fill, non-left joins, duplicate
-right keys: ``SKL003``); non-UTC time zones, dynamic joins and unknown ops (``SKL002``);
-unbounded string mutations (``str.slice``, ``str.replace_all``, a normalisation that does
-not feed a bounded vocabulary: ``SKL005``).
+right keys: ``SKL003``); dynamic joins and unknown ops (``SKL002``); unbounded string
+mutations (``str.slice``, ``str.replace_all``, ``str.len_chars``, a normalisation that
+does not feed a bounded vocabulary), arbitrary-format ``str.strptime`` and non-UTC time
+zones (``SKL005``).
+
+**Ingress boundary** (``target="onnx-boundary"``, ``backend/boundary.py``). Every string
+or datetime column that is a pure function of one raw input column carries the chain of
+boundary ops computing it (``PCol.ingress``). An op from the list above is then lifted
+with its whole chain to ``boundary.json`` and becomes one extra graph input; columns that
+depend on anything else (another column, a fitted step, a join) cannot be lifted and
+still fail with ``SKL005``.
 """
 
 from __future__ import annotations
@@ -52,10 +60,12 @@ from typing import Any
 import numpy as np
 
 from skiln.backend import polyfills
+from skiln.backend.boundary import Ingress
 from skiln.frontends.frame import Block, ColMeta, Context, Fold, Frame, Unsupported
 from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, Severity
 from skiln.ir.graph import NP_DTYPES, TIME_UNITS, Value
 from skiln.ir.types import STRING_NULL, DType, Provenance
+from skiln.runtime.boundary import WHITESPACE, BoundaryError, is_literal_pattern
 
 TESTED_PLAN_VERSION = 14
 INT64_MIN = polyfills.INT64_MIN
@@ -70,13 +80,7 @@ _INT_BOUNDS = {
     "UInt32": (0, 2**32 - 1),
     "UInt64": (0, 2**63 - 1),  # shortcut: values beyond int64 are not representable
 }
-UNICODE_WHITESPACE = "".join(
-    chr(c)
-    for c in (
-        *range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B),
-        0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
-    )
-)  # fmt: skip
+UNICODE_WHITESPACE = WHITESPACE
 """Rust's ``char::is_whitespace`` (what ``str.strip_chars()`` strips)."""
 _BATCH_FUNCTIONS = {
     "shift", "diff", "cum_sum", "cum_prod", "cum_min", "cum_max", "cum_count", "rank",
@@ -247,6 +251,9 @@ class PCol:
     """``str.split(delimiter)`` of this string (the only ``List`` Polars column read)."""
     fold: Fold | None = None
     """``value`` is the raw string; the column is its unmaterialised normalisation."""
+    ingress: Ingress | None = None
+    """The boundary ops computing this column from one raw input column, if it is a pure
+    function of one (``onnx-boundary`` can lift it out of the graph)."""
 
 
 def kind(dtype: Any) -> str:
@@ -427,12 +434,11 @@ def _extend_fold(fold: Fold | None, op: str, chars: str | None) -> Fold:
 
 def _ingress(what: str) -> Unsupported:
     return Unsupported(
-        f"{what} cannot be computed inside an ONNX graph (ONNX has no substring, replace "
-        "or case-mapping op)",
-        "apply it before calling the model, feed the result straight into a bounded "
-        "vocabulary (an encoder, replace_strict, is_in, ==, a static join), or "
-        "target='onnx-boundary' (string ingress at the graph boundary; planned, not in this "
-        "release)",
+        f"{what} cannot be computed inside an ONNX graph (ONNX has no substring, replace, "
+        "case-mapping, string-length, free-format date parsing or time-zone op)",
+        "target='onnx-boundary' runs it on the raw input column before the graph "
+        "(boundary.json); or apply it before calling the model, or feed the result straight "
+        "into a bounded vocabulary (an encoder, replace_strict, is_in, ==, a static join)",
         DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
     )
 
@@ -448,8 +454,11 @@ class _Reader:
         self.where = where
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        # predicate/slice pushdown would fold filter()/head() into the input scan
-        flags = QueryOptFlags(predicate_pushdown=False, slice_pushdown=False)
+        # predicate/slice pushdown would fold filter()/head() into the input scan; common
+        # subexpression elimination would name diagnostics after hidden __POLARS_CSER columns
+        flags = QueryOptFlags(
+            predicate_pushdown=False, slice_pushdown=False, comm_subexpr_elim=False
+        )
         self.nt = lf._ldf.with_optimizations(flags._pyoptflags).visit()
         version = tuple(self.nt.version())
         if version[0] != TESTED_PLAN_VERSION:
@@ -545,6 +554,56 @@ class _Reader:
             out = self.g.op("And", out, m)
         return out
 
+    # ---------------------------------------------------------------- boundary
+
+    def lift(self, c: PCol, op: dict[str, Any] | None, dtype: Any, what: str) -> PCol:
+        """``c`` then ``op`` computed at the ingress boundary (an extra graph input)."""
+        boundary = self.ctx.boundary
+        assert boundary is not None
+        if c.ingress is None or c.split is not None:
+            raise self.fail(
+                f"{what} needs the ingress boundary, but its input is not a chain of string / "
+                "datetime operations on one raw input column (it depends on another column, a "
+                "fitted step, a join or a computed value), so it cannot be lifted out of the "
+                "graph",
+                "apply it to a raw input column at the start of the pipeline, or "
+                "target='split-auto' to run this step in Python before the ONNX graph",
+                DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+            )
+        ingress = c.ingress if op is None else c.ingress.then(op)
+        try:
+            value, vtype = boundary.lift(ingress, self.fail("").provenance or self.where)
+        except BoundaryError as exc:
+            raise self.fail(
+                f"{what} cannot run at the ingress boundary: {exc}",
+                "rewrite it with supported options, or target='split-auto' to run this step "
+                "in Python before the ONNX graph",
+                DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+            ) from None
+        if vtype.kind == "string":
+            return PCol(value, None, dtype, ingress=ingress)
+        valid = self.g.op("Not", self.g.op("Equal", value, self.g.scalar(INT64_MIN, DType.INT64)))
+        return PCol(value, valid, dtype, ingress=ingress)
+
+    def boundary_op(self, c: PCol, op: dict[str, Any], dtype: Any, what: str) -> PCol:
+        """An op only the boundary can run: lifted, or ``SKL005`` without a boundary."""
+        if self.ctx.boundary is None:
+            raise _ingress(what)
+        return self.lift(c, op, dtype, what)
+
+    def materialize(self, c: PCol, what: str) -> PCol:
+        """A normalised string (``fold``) as a real string column: lifted to the boundary,
+        or ``SKL005`` without one."""
+        if c.fold is None:
+            return c
+        if self.ctx.boundary is None:
+            raise _ingress(what)
+        return self.lift(c, None, c.dtype, what)
+
+    def extend(self, c: PCol, op: dict[str, Any]) -> Ingress | None:
+        """``c``'s ingress chain followed by ``op`` (an op ONNX also computes)."""
+        return None if c.ingress is None else c.ingress.then(op)
+
     # ---------------------------------------------------------------- input
 
     def _input_columns(self) -> dict[str, PCol]:
@@ -572,7 +631,7 @@ class _Reader:
                     value = g.op("Cast", filled, to=_ir(dtype).value)
                 elif _ir(dtype) is not block.dtype and k != "str":
                     value = g.op("Cast", value, to=_ir(dtype).value)
-                out[name] = PCol(value, valid, dtype, fold=meta.fold)
+                out[name] = PCol(value, valid, dtype, fold=meta.fold, ingress=meta.ingress)
         return out
 
     # ---------------------------------------------------------------- plan
@@ -869,8 +928,9 @@ class _Reader:
         )
         if same or (src == "str" and dst == "str"):
             return replace(c, dtype=dtype)
-        if c.fold is not None or c.split is not None:
-            raise _ingress(f"cast of a normalised string column to {dtype}")
+        if c.split is not None:
+            raise _ingress(f"cast of a list column to {dtype}")
+        c = self.materialize(c, f"cast of a normalised string column to {dtype}")
         if src == "null":
             return self.literal(None, dtype)
         if src == "str":
@@ -1087,7 +1147,8 @@ class _Reader:
         g = self.g
         lit = self._string_literal(other)
         if lit is None:
-            raise _ingress("comparing a normalised string column with another column")
+            what = "comparing a normalised string column with another column"
+            return self._compare(op, self.materialize(a, what), self.materialize(b, what))
         assert folded.fold is not None
         (match,) = fold_match(self.ctx, folded.value, folded.fold, [lit])
         hit = match if match is not None else g.op("Not", self.rows)
@@ -1127,8 +1188,10 @@ class _Reader:
     def ternary(self, pred: PCol, t: PCol, f: PCol, dtype: Any) -> PCol:
         g = self.g
         cond = pred.value if pred.valid is None else g.op("And", pred.value, pred.valid)
-        if t.fold is not None or f.fold is not None or t.split is not None or f.split is not None:
-            raise _ingress("when/then/otherwise over a normalised string or list column")
+        if t.split is not None or f.split is not None:
+            raise _ingress("when/then/otherwise over a list column")
+        what = "when/then/otherwise over a normalised string column"
+        t, f = self.materialize(t, what), self.materialize(f, what)
         tv, fv = self._as(t, dtype), self._as(f, dtype)
         value = g.op("Where", cond, tv.value, fv.value)
         if kind(dtype) == "str" or (tv.valid is None and fv.valid is None):
@@ -1279,7 +1342,13 @@ def _f_clip(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> 
 
 def _f_fill_null(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
     x, fill = args
-    return _coalesce(r, [x, fill], dtype)
+    lit = r._string_literal(fill) if kind(x.dtype) == "str" else None
+    if lit is None or lit == STRING_NULL:
+        return _coalesce(r, [x, fill], dtype)
+    op = {"op": "fill_null", "value": lit}
+    if x.fold is not None and r.ctx.boundary is not None and x.ingress is not None:
+        return r.lift(x, op, dtype, "fill_null on a normalised string column")
+    return replace(_coalesce(r, [x, fill], dtype), ingress=r.extend(x, op))
 
 
 def _f_fill_strategy(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
@@ -1291,8 +1360,9 @@ def _f_fill_strategy(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype:
 def _coalesce(r: _Reader, args: list[PCol], dtype: Any) -> PCol:
     g = r.g
     cols = [r._as(a, dtype) for a in args]
-    if any(c.fold is not None or c.split is not None for c in cols):
-        raise _ingress("fill_null / coalesce on a normalised string column")
+    if any(c.split is not None for c in cols):
+        raise _ingress("fill_null / coalesce on a list column")
+    cols = [r.materialize(c, "fill_null / coalesce on a normalised string column") for c in cols]
     out = cols[-1]
     for c in cols[-2::-1]:
         null = r.null_mask(c)
@@ -1498,6 +1568,8 @@ def _f_replace(strict: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], 
         new_series = _pl().Series(
             news, dtype=dtype if out_kind != "str" else _pl().String, strict=False
         )
+        if x.fold is not None and not strict:
+            x = r.materialize(x, "replace (non-strict) on a normalised string column")
         if x.fold is not None:
             assert x.fold is not None
             matches = fold_match(r.ctx, x.value, x.fold, [str(v) for v in olds])
@@ -1506,8 +1578,6 @@ def _f_replace(strict: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], 
                 m = matches[i]
                 if m is not None:
                     idx = g.op("Where", m, g.scalar(i, DType.INT64), idx)
-            if not strict:
-                raise _ingress("replace (non-strict) on a normalised string column")
         else:
             key_series = _pl().Series(
                 olds, dtype=x.dtype if kind(x.dtype) != "str" else _pl().String
@@ -1532,12 +1602,21 @@ def _f_replace(strict: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], 
     return run
 
 
+def _local(dtype: Any) -> bool:
+    """A datetime whose calendar fields depend on a time zone's rules (not naive / UTC)."""
+    return getattr(dtype, "time_zone", None) not in (None, "UTC")
+
+
 def _f_temporal(field: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
     def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
         (x,) = args
         if kind(x.dtype) not in ("datetime", "date"):
             raise r.fail(f"dt.{field} needs a Datetime or Date column, got {x.dtype}")
-        r._check_tz(x.dtype)
+        if _local(x.dtype):
+            zone = x.dtype.time_zone
+            return r.boundary_op(
+                x, {"op": "field", "field": field}, dtype, f"dt.{field} in time zone {zone!r}"
+            )
         value = r.g.op("CalendarField", x.value, unit=_unit(x.dtype), field=field)
         return PCol(value, x.valid, dtype)
 
@@ -1584,37 +1663,72 @@ def _f_total(unit: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any],
 
 def _f_date(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
     (x,) = args
-    r._check_tz(x.dtype)
+    if _local(x.dtype):
+        what = f"dt.date in time zone {x.dtype.time_zone!r}"
+        return r.boundary_op(x, {"op": "date"}, dtype, what)
     return PCol(r._rescale(x.value, _unit(x.dtype), "d"), x.valid, dtype)
 
 
 def _f_tz(convert: bool) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
     def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
         x = args[0]
-        r._check_tz(x.dtype)
-        r._check_tz(dtype)
-        return replace(x, dtype=dtype)
+        if not (_local(x.dtype) or _local(dtype)):
+            return replace(x, dtype=dtype)  # naive <-> UTC: the epoch is unchanged
+        zone = getattr(dtype, "time_zone", None)
+        if convert:
+            op: dict[str, Any] = {"op": "convert_time_zone", "time_zone": zone}
+            what = f"dt.convert_time_zone({zone!r})"
+        else:
+            ambiguous = _string_arg(r, args[1], "replace_time_zone(ambiguous=...)")
+            op = {
+                "op": "replace_time_zone",
+                "time_zone": zone,
+                "ambiguous": ambiguous,
+                "non_existent": str(data[2]),
+            }
+            what = f"dt.replace_time_zone({zone!r})"
+        return r.boundary_op(x, op, dtype, f"{what}: time zone rules (DST)")
 
     return run
 
 
 def _f_strptime(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
     x = args[0]
-    fmt, exact = data[1], data[3] if len(data) > 3 else True
-    if x.fold is not None or x.split is not None:
-        raise _ingress("str.strptime of a normalised string")
-    if fmt not in polyfills.DATETIME_FORMATS:
-        raise r.fail(
-            f"str.strptime format {fmt!r} is not supported",
-            f"use one of {sorted(polyfills.DATETIME_FORMATS)}",
-        )
+    fmt, strict, exact = data[1], bool(data[2]), data[3] if len(data) > 3 else True
+    if x.split is not None:
+        raise _ingress("str.strptime of a list column")
     if not exact:
-        raise r.fail("str.strptime(exact=False) is not supported", "use exact=True")
-    r._check_tz(dtype)
+        raise r.fail(
+            "str.strptime(exact=False) (searching for a date inside the string) is not supported",
+            "use exact=True with the full format (strip surrounding text with str.replace "
+            "first), or target='split-auto'",
+            DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+        )
+    is_date = kind(dtype) == "date"
+    op = {
+        "op": "strptime",
+        "format": fmt,
+        "to": "date" if is_date else "datetime",
+        "unit": "d" if is_date else str(dtype.time_unit),
+        "time_zone": None if is_date else dtype.time_zone,
+        "strict": strict,
+        "ambiguous": _string_arg(r, args[1], "str.strptime(ambiguous=...)")
+        if len(args) > 1
+        else "raise",
+    }
+    if fmt not in polyfills.DATETIME_FORMATS or x.fold is not None or _local(dtype):
+        what = f"str.strptime with format {fmt!r}" + (
+            f" in time zone {dtype.time_zone!r}" if _local(dtype) else ""
+        )
+        if x.fold is not None:
+            what = "str.strptime of a normalised string"
+        return r.boundary_op(x, op, dtype, what)
+    # shortcut: strict=True parses like strict=False in ONNX (an unparseable string is
+    # null instead of an error); the source pipeline raises there, so parity skips it.
     unit = _unit(dtype)
     value = r.g.op("ParseDatetime", x.value, format=fmt, unit=unit)
     valid = r.g.op("Not", r.g.op("Equal", value, r.g.scalar(INT64_MIN, DType.INT64)))
-    return PCol(value, valid, dtype)
+    return PCol(value, valid, dtype, ingress=r.extend(x, op))
 
 
 def _string_arg(r: _Reader, c: PCol, what: str) -> str:
@@ -1628,8 +1742,7 @@ def _f_split(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) ->
     x, by = args
     if data[1]:
         raise r.fail("str.split(inclusive=True) is not supported")
-    if x.fold is not None:
-        raise _ingress("str.split of a normalised string")
+    x = r.materialize(x, "str.split of a normalised string")
     delimiter = _string_arg(r, by, "str.split")
     if not delimiter:
         raise r.fail("str.split('') (split into characters) is not supported")
@@ -1654,8 +1767,7 @@ def _f_match(mode: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any],
         g = r.g
         text = _string_arg(r, pat, f"str.{mode}")
         if mode == "contains" and not data[1]:  # a regex pattern
-            if x.fold is not None:
-                raise _ingress("a regex str.contains on a normalised string")
+            x = r.materialize(x, "a regex str.contains on a normalised string")
             pattern = f"(?s:.*)(?:{_rust_regex(r, text)})(?s:.*)"
         elif x.fold is not None:
             assert x.fold is not None
@@ -1697,20 +1809,98 @@ def _rust_regex(r: _Reader, pattern: str) -> str:
     return pattern
 
 
+def _chars(r: _Reader, c: PCol, what: str) -> str | None:
+    return None if kind(c.dtype) == "null" else _string_arg(r, c, what)
+
+
+def _folded(
+    r: _Reader, x: PCol, op: dict[str, Any], kind_: str, chars: str | None, dtype: Any
+) -> PCol:
+    """A strip / case change kept as an unmaterialised ``Fold`` (bounded vocabularies match
+    it in ONNX); with a boundary, a fold ONNX cannot represent is lifted instead."""
+    if x.split is not None:
+        raise r.fail(f"str.{op['op']} on a list column")
+    try:
+        fold = _extend_fold(x.fold, kind_, chars)
+    except Unsupported:
+        if r.ctx.boundary is None or x.ingress is None:
+            raise
+        return r.lift(x, op, dtype, f"str.{op['op']}")
+    return PCol(x.value, None, dtype, fold=fold, ingress=r.extend(x, op))
+
+
 def _f_strip(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
     x, chars = args
-    chars_text = None if kind(chars.dtype) == "null" else _string_arg(r, chars, "str.strip_chars")
-    if x.split is not None:
-        raise r.fail("str.strip_chars on a list column")
-    return PCol(x.value, None, dtype, fold=_extend_fold(x.fold, "strip", chars_text))
+    text = _chars(r, chars, "str.strip_chars")
+    op = {"op": "strip_chars", "side": "both", "characters": text}
+    return _folded(r, x, op, "strip", text, dtype)
 
 
 def _f_case(op: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
     def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
         (x,) = args
-        return PCol(x.value, None, dtype, fold=_extend_fold(x.fold, op, None))
+        spec = {"op": "to_lowercase" if op == "lower" else "to_uppercase"}
+        return _folded(r, x, spec, op, None, dtype)
 
     return run
+
+
+def _f_strip_side(side: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
+    def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
+        x, chars = args
+        text = _chars(r, chars, f"str.strip_chars_{side}")
+        op = {"op": "strip_chars", "side": side, "characters": text}
+        return r.boundary_op(x, op, dtype, f"str.strip_chars_{side}")
+
+    return run
+
+
+def _int_arg(r: _Reader, c: PCol, what: str, *, nullable: bool = False) -> int | None:
+    if nullable and kind(c.dtype) == "null":
+        return None
+    v = _scalar(r, c)
+    if v is None or isinstance(v, bool | str) or not float(v).is_integer():
+        raise r.fail(f"{what} needs a literal integer argument")
+    return int(v)
+
+
+def _f_slice(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
+    x, offset, length = args
+    op = {
+        "op": "slice",
+        "offset": _int_arg(r, offset, "str.slice offset"),
+        "length": _int_arg(r, length, "str.slice length", nullable=True),
+    }
+    return r.boundary_op(x, op, dtype, "str.slice")
+
+
+def _f_head_tail(name: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
+    def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
+        x, n = args
+        op = {"op": name, "n": _int_arg(r, n, f"str.{name}")}
+        return r.boundary_op(x, op, dtype, f"str.{name}")
+
+    return run
+
+
+def _f_str_replace(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
+    x, pattern, value = args
+    pat = _string_arg(r, pattern, "str.replace pattern")
+    val = _string_arg(r, value, "str.replace value")
+    n, literal = int(data[1]), bool(data[2])
+    op = {
+        "op": "replace",
+        "pattern": pat,
+        "value": val,
+        "literal": literal or is_literal_pattern(pat),
+        "n": n,
+    }
+    return r.boundary_op(x, op, dtype, "str.replace / str.replace_all")
+
+
+def _f_len_chars(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
+    (x,) = args
+    return r.boundary_op(x, {"op": "len_chars"}, dtype, "str.len_chars")
 
 
 def _f_concat(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
@@ -1721,8 +1911,9 @@ def _f_concat(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -
     out: Value | None = None
     null: Value | None = None
     for c in args:
-        if kind(c.dtype) != "str" or c.fold is not None or c.split is not None:
+        if kind(c.dtype) != "str" or c.split is not None:
             raise _ingress(f"pl.concat_str of a {c.dtype} column (number formatting)")
+        c = r.materialize(c, "pl.concat_str of a normalised string")
         if out is not None and sep:
             out = g.op("StringConcat", out, g.scalar(sep, DType.STRING))
         out = c.value if out is None else g.op("StringConcat", out, c.value)
@@ -1737,12 +1928,14 @@ def _f_concat(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -
 
 def _unbounded(what: str) -> Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol]:
     def run(r: _Reader, args: list[PCol], data: tuple[Any, ...], dtype: Any) -> PCol:
-        if r.ctx.target == "onnx-strict":
+        if r.ctx.boundary is None:
             raise _ingress(what)
         raise r.fail(
-            f"{what} has no standard ONNX lowering and skiln does not run string ingress "
-            "outside the graph yet",
-            "apply it before calling the model",
+            f"{what} has no ONNX lowering and is not one of the ingress boundary ops "
+            "(str.slice / head / tail / replace / strip_chars* / to_lowercase / to_uppercase "
+            "/ len_chars / fill_null, str.strptime, time zones)",
+            "apply it before calling the model, or target='split-auto' to run this step in "
+            "Python before the ONNX graph",
             DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
         )
 
@@ -1850,12 +2043,13 @@ _FUNCTIONS: dict[str, Callable[[_Reader, list[PCol], tuple[Any, ...], Any], PCol
     "StringFunction.Lowercase": _f_case("lower"),
     "StringFunction.Uppercase": _f_case("upper"),
     "StringFunction.ConcatHorizontal": _f_concat,
-    "StringFunction.Slice": _unbounded("str.slice"),
-    "StringFunction.Replace": _unbounded("str.replace / str.replace_all"),
-    "StringFunction.StripCharsStart": _unbounded("str.strip_chars_start"),
-    "StringFunction.StripCharsEnd": _unbounded("str.strip_chars_end"),
-    "StringFunction.Head": _unbounded("str.head"),
-    "StringFunction.Tail": _unbounded("str.tail"),
+    "StringFunction.Slice": _f_slice,
+    "StringFunction.Replace": _f_str_replace,
+    "StringFunction.StripCharsStart": _f_strip_side("start"),
+    "StringFunction.StripCharsEnd": _f_strip_side("end"),
+    "StringFunction.Head": _f_head_tail("head"),
+    "StringFunction.Tail": _f_head_tail("tail"),
+    "StringFunction.LenChars": _f_len_chars,
     "StringFunction.ZFill": _unbounded("str.zfill"),
     "StringFunction.PadStart": _unbounded("str.pad_start"),
     "StringFunction.PadEnd": _unbounded("str.pad_end"),
@@ -1948,7 +2142,7 @@ def _to_frame(r: _Reader, table: dict[str, PCol]) -> Frame:
         k = kind(col.dtype)
         if col.split is not None:
             raise r.fail("a list column (str.split without .list.get) leaves the Polars step")
-        meta = ColMeta(polars_dtype=col.dtype, valid=col.valid, fold=col.fold)
+        meta = ColMeta(polars_dtype=col.dtype, valid=col.valid, fold=col.fold, ingress=col.ingress)
         value = col.value
         discrete = True
         if k == "float":

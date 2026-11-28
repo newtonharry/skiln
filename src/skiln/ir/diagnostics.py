@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
@@ -29,6 +29,8 @@ class DiagnosticCode(StrEnum):
     PARITY_FAILURE = "SKL007"
     LOOKUP_TABLE_SIZE = "SKL008"
     SCHEMA_ERROR = "SKL009"
+    SPLIT_PARTITION = "SKL010"
+    """How ``target="split-auto"`` cut the pipeline (or why no cut is portable)."""
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,23 @@ class Diagnostic:
     fix_hint: str | None = None
     counterexample: dict[str, Any] | None = None
     """One input row (column -> value) that reproduces the problem."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe form (``skiln check --json``)."""
+        return {
+            "code": self.code.value,
+            "severity": self.severity.value,
+            "message": self.message,
+            "provenance": None
+            if self.provenance is None
+            else {
+                "step_path": list(self.provenance.step_path),
+                "estimator_type": self.provenance.estimator_type,
+                "expr_desc": self.provenance.expr_desc,
+            },
+            "fix_hint": self.fix_hint,
+            "counterexample": json.loads(json.dumps(self.counterexample, default=repr)),
+        }
 
     def format(self) -> str:
         label = self.severity.value.upper()
@@ -87,6 +106,21 @@ class PortabilityReport:
     target: TargetTier
     diagnostics: tuple[Diagnostic, ...] = ()
     precision: Precision = "float64"
+    details: dict[str, Any] = field(default_factory=dict, compare=False)
+    """Structured results beyond diagnostics: ``"boundary"`` (the onnx-boundary steps) and
+    ``"split"`` (the split-auto cut point and scorecard)."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe form (``skiln check --json``)."""
+        return {
+            "target": self.target,
+            "precision": self.precision,
+            "ok": self.ok,
+            "errors": len(self.errors),
+            "warnings": len(self.warnings),
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+            "details": json.loads(json.dumps(self.details, default=repr)),
+        }
 
     @property
     def errors(self) -> tuple[Diagnostic, ...]:

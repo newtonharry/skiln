@@ -10,7 +10,7 @@ when a step needs one.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -78,6 +78,9 @@ class ColMeta:
     block value holds NaN for null, as scikit-learn sees it)."""
     fold: Fold | None = None
     """The block value is the raw string; the column is its ``fold`` (see ``Fold``)."""
+    ingress: Any = None
+    """``backend.boundary.Ingress``: the boundary ops computing this column from one raw
+    input column, when it is such a pure function (``onnx-boundary`` can lift it)."""
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,8 @@ class Context:
     through unchanged), so a custom step may be read as a Polars transformation."""
     polars_steps: int = 0
     """Polars transformations compiled so far."""
+    boundary: Any = None
+    """``backend.boundary.BoundaryBuilder`` with ``target="onnx-boundary"``, else None."""
 
     def warn(
         self, message: str, code: DiagnosticCode = DiagnosticCode.UNSUPPORTED_ESTIMATOR
@@ -201,6 +206,7 @@ class Context:
         g = self.graph
         parts: list[Value] = []
         for block in frame.blocks:
+            block = self.unfold(block)
             check_plain(block)
             if block.dtype is DType.STRING and dtype is not DType.STRING:
                 raise Unsupported(
@@ -213,6 +219,26 @@ class Context:
         if not parts:
             raise Unsupported("step receives no columns")
         return parts[0] if len(parts) == 1 else g.op("Concat", *parts, axis=1)
+
+    def unfold(self, block: Block) -> Block:
+        """With a boundary, materialise unmaterialised string folds (``ColMeta.fold``) of
+        raw input columns as boundary outputs; other blocks are returned unchanged."""
+        metas = [block.meta_of(j) for j in range(len(block.names))]
+        if self.boundary is None or not any(m and m.fold and m.ingress for m in metas):
+            return block
+        g = self.graph
+        columns: list[Value] = []
+        new_metas: list[ColMeta | None] = []
+        for j, meta in enumerate(metas):
+            if meta is not None and meta.fold is not None and meta.ingress is not None:
+                value, _ = self.boundary.lift(meta.ingress, g.provenance)
+                columns.append(g.op("Unsqueeze", value, axes=[1]))
+                meta = replace(meta, fold=None)
+            else:
+                columns.append(g.op("Slice", block.value, starts=[j], ends=[j + 1], axes=[1]))
+            new_metas.append(meta)
+        value = columns[0] if len(columns) == 1 else g.op("Concat", *columns, axis=1)
+        return Block(value, block.names, block.discrete, tuple(new_metas))
 
 
 def check_plain(block: Block) -> None:
@@ -235,8 +261,8 @@ def check_plain(block: Block) -> None:
             "compiled: OneHotEncoder / OrdinalEncoder categories, replace_strict, is_in, ==, "
             "or a static join on the column",
             "encode the column right after normalising it, normalise it before calling the "
-            "model, or target='onnx-boundary' (string ingress at the graph boundary; "
-            "planned, not in this release)",
+            "model, or target='onnx-boundary' (runs the normalisation of a raw input column "
+            "at the graph boundary)",
             DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
         )
 

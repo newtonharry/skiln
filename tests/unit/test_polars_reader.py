@@ -411,7 +411,7 @@ REJECTIONS: dict[str, tuple[Callable[[pl.DataFrame], Any], DiagnosticCode, str]]
     ),
     "non_utc_timezone": (
         lambda d: d.select(pl.col("u").dt.convert_time_zone("Australia/Sydney").dt.hour()),
-        DiagnosticCode.UNSUPPORTED_POLARS_OP,
+        DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
         "Australia/Sydney",
     ),
     "str_slice": (

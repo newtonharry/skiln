@@ -5,8 +5,11 @@ A bundle is a directory::
     model.onnx           the compiled graph
     manifest.json        BundleManifest, with SHA-256 + size of every artifact
     parity_report.json   optional verification evidence
+    boundary.json        onnx-boundary: the ingress ops run before the graph
+    prefix.pkl           split-auto: the fitted pipeline prefix run before the graph
 
-Serving-runtime module: standard library and ``skiln.runtime.manifest`` only.
+Serving-runtime module: standard library and ``skiln.runtime`` only. ``prefix.pkl`` is
+returned as bytes (after its SHA-256 is verified); only ``PortableModel`` unpickles it.
 """
 
 from __future__ import annotations
@@ -18,14 +21,29 @@ import os
 import shutil
 import stat
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from skiln.runtime.manifest import ArtifactEntry, BundleManifest, ManifestError
+from skiln.runtime.manifest import (
+    BOUNDARY_KEY,
+    SPLIT_KEY,
+    ArtifactEntry,
+    BundleManifest,
+    ManifestError,
+)
 
 MODEL_FILE = "model.onnx"
 MANIFEST_FILE = "manifest.json"
 PARITY_FILE = "parity_report.json"
+BOUNDARY_FILE = "boundary.json"
+PREFIX_FILE = "prefix.pkl"
+_ARTIFACT_KEYS = {
+    MODEL_FILE: "model",
+    PARITY_FILE: "parity_report",
+    BOUNDARY_FILE: "boundary",
+    PREFIX_FILE: "prefix",
+}
 
 
 class BundleIntegrityError(ValueError):
@@ -41,6 +59,9 @@ def write_bundle(
     onnx_bytes: bytes,
     manifest: BundleManifest,
     parity_report: dict[str, Any] | None = None,
+    *,
+    boundary_json: str | None = None,
+    prefix: bytes | None = None,
 ) -> BundleManifest:
     """Write a bundle directory atomically and return the manifest as written.
 
@@ -64,10 +85,11 @@ def write_bundle(
         files[PARITY_FILE] = (
             json.dumps(parity_report, sort_keys=True, indent=2, allow_nan=False) + "\n"
         ).encode()
-    artifacts = {
-        ("model" if name == MODEL_FILE else "parity_report"): _entry(name, data)
-        for name, data in files.items()
-    }
+    if boundary_json is not None:
+        files[BOUNDARY_FILE] = boundary_json.encode()
+    if prefix is not None:
+        files[PREFIX_FILE] = prefix
+    artifacts = {_ARTIFACT_KEYS[name]: _entry(name, data) for name, data in files.items()}
     written = dataclasses.replace(manifest, artifacts=artifacts)
     files[MANIFEST_FILE] = written.to_json().encode()
 
@@ -99,13 +121,26 @@ def _replaceable_dir(path: Path) -> bool:
     return os.path.lexists(path / MANIFEST_FILE) or not any(path.iterdir())
 
 
-def read_bundle(
-    path: str | os.PathLike[str],
-) -> tuple[bytes, BundleManifest, dict[str, Any] | None]:
+@dataclass(frozen=True)
+class BundleFiles:
+    """A bundle's verified contents (every artifact's size and SHA-256 checked)."""
+
+    onnx_bytes: bytes
+    manifest: BundleManifest
+    parity_report: dict[str, Any] | None
+    boundary_json: str | None
+    """``boundary.json`` (onnx-boundary bundles with boundary steps)."""
+    prefix: bytes | None
+    """``prefix.pkl`` (split-auto bundles with a Python prefix); never unpickled here."""
+
+
+def read_bundle(path: str | os.PathLike[str]) -> BundleFiles:
     """Read and verify a bundle: schema version, then size + SHA-256 of every artifact.
 
     Bundle files must be regular files directly inside ``path``; symlinks are rejected so a
-    bundle cannot make the loader read files outside it.
+    bundle cannot make the loader read files outside it. A manifest that declares
+    boundary steps (``metadata.boundary``) or a split prefix (``metadata.split``) must list
+    ``boundary.json`` / ``prefix.pkl`` among its hashed artifacts.
     """
     root = Path(path)
     raw_manifest = _read_bundle_file(root, MANIFEST_FILE)
@@ -120,6 +155,23 @@ def read_bundle(
         manifest = BundleManifest.from_dict(raw)
     except ManifestError as exc:
         raise BundleIntegrityError(f"{manifest_path}: invalid manifest: {exc}") from exc
+
+    declared = {
+        "boundary": BOUNDARY_KEY in manifest.metadata,
+        "prefix": bool((manifest.metadata.get(SPLIT_KEY) or {}).get("prefix_steps")),
+    }
+    for key, needed in declared.items():
+        file_name = BOUNDARY_FILE if key == "boundary" else PREFIX_FILE
+        if needed and key not in manifest.artifacts:
+            raise BundleIntegrityError(
+                f"{manifest_path}: the manifest declares {key} steps but lists no hashed "
+                f"{file_name} artifact (missing or tampered with)"
+            )
+        if not needed and key in manifest.artifacts:
+            raise BundleIntegrityError(
+                f"{manifest_path}: artifact {file_name} is listed but the manifest declares no "
+                f"{key} steps"
+            )
 
     contents: dict[str, bytes] = {}
     for key, entry in manifest.artifacts.items():
@@ -151,7 +203,13 @@ def read_bundle(
             raise BundleIntegrityError(
                 f"{parity_path} must hold a JSON object, got {type(parity).__name__}"
             )
-    return contents["model"], manifest, parity
+    boundary_json = None
+    if "boundary" in contents:
+        try:
+            boundary_json = contents["boundary"].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BundleIntegrityError(f"{root / BOUNDARY_FILE} is not UTF-8: {exc}") from exc
+    return BundleFiles(contents["model"], manifest, parity, boundary_json, contents.get("prefix"))
 
 
 # O_NOFOLLOW makes the open itself refuse a symlink, closing the gap between the checks

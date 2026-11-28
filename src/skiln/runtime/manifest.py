@@ -25,9 +25,11 @@ from skiln.ir.types import (
 )
 
 __all__ = [
+    "BOUNDARY_KEY",
     "DEFAULT_OPSETS",
     "MANIFEST_JSON_SCHEMA_V1",
     "SCHEMA_VERSION",
+    "SPLIT_KEY",
     "ArtifactEntry",
     "BundleManifest",
     "ManifestError",
@@ -39,6 +41,10 @@ __all__ = [
 SCHEMA_VERSION = "1.0"
 TEMPORAL_KEY = "temporal_columns"
 """``metadata`` key mapping datetime input columns to ``ColumnSchema.temporal``."""
+BOUNDARY_KEY = "boundary"
+"""``metadata`` key of an onnx-boundary bundle's boundary summary (``boundary.json``)."""
+SPLIT_KEY = "split"
+"""``metadata`` key of a split-auto bundle's handoff contract (``prefix.pkl``)."""
 DEFAULT_OPSETS: dict[str, int] = {"ai.onnx": 21, "ai.onnx.ml": 5}
 Task = Literal["regression", "classification", "transform"]
 TASKS: tuple[Task, ...] = ("regression", "classification", "transform")
@@ -429,7 +435,42 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                         "type": "string",
                         "pattern": TEMPORAL_PATTERN,
                     },
-                }
+                },
+                BOUNDARY_KEY: {
+                    "type": "object",
+                    "required": ["version", "outputs"],
+                    "properties": {
+                        "version": {"type": "string"},
+                        "outputs": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["name", "source", "type", "ops"],
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "source": {"type": "string"},
+                                    "type": {"type": "string"},
+                                    "ops": {"type": "array", "items": {"type": "string"}},
+                                },
+                            },
+                        },
+                    },
+                },
+                SPLIT_KEY: {
+                    "type": "object",
+                    "required": ["prefix_steps", "suffix_steps", "handoff_schema"],
+                    "properties": {
+                        "prefix_steps": {
+                            "type": "array",
+                            "items": {"type": "object", "required": ["name", "type", "reason"]},
+                        },
+                        "suffix_steps": {
+                            "type": "array",
+                            "items": {"type": "object", "required": ["name", "type"]},
+                        },
+                        "handoff_schema": {"type": "object"},
+                    },
+                },
             },
         },
     },

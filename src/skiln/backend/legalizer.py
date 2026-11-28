@@ -65,9 +65,9 @@ ONNX_OPS: dict[str, str] = {
 """Legal (post-lowering) ops and their domains: the ``onnx-strict`` capability set."""
 
 TARGET_OPS: dict[TargetTier, frozenset[str]] = {
-    # shortcut: every tier emits the same standard op set. The tiers differ in what the
-    # frontends accept (unbounded string mutations need "onnx-boundary"); split-auto
-    # partitioning into ONNX and pre-processing stages is not implemented yet.
+    # Every tier emits the same standard op set. The tiers differ in what runs outside the
+    # graph: onnx-boundary lifts ingress chains into boundary.json (backend/boundary.py),
+    # split-auto compiles an onnx-strict suffix after a Python prefix (backend/partitioner.py).
     "onnx-strict": frozenset(ONNX_OPS),
     "onnx-boundary": frozenset(ONNX_OPS),
     "split-auto": frozenset(ONNX_OPS),

@@ -6,9 +6,12 @@ Imported lazily by ``skiln.api`` so that serving code never loads the compiler s
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+import onnx
+
+from skiln.backend.boundary import BOUNDARY_PREFIX, BoundaryBuilder, source_ingress, summary
 from skiln.backend.emitter import emit
 from skiln.backend.legalizer import legalize
 from skiln.frontends.frame import (
@@ -34,7 +37,7 @@ from skiln.ir.types import (
     TargetTier,
     parse_temporal,
 )
-from skiln.runtime.manifest import BundleManifest, Task
+from skiln.runtime.manifest import BOUNDARY_KEY, BundleManifest, Task
 from skiln.runtime.model import (
     LABEL,
     PREDICTION,
@@ -69,7 +72,7 @@ def _schema_inputs(graph: IRGraph, schema: InputSchema, ctx: Context, sample: An
             column = graph.op("Unsqueeze", value, axes=[1])
         discrete = col.dtype in (DType.INT64, DType.BOOL, DType.STRING)
         unit, tz = parse_temporal(col.temporal) if col.temporal else (None, None)
-        meta = ColMeta(polars_dtypes.get(col.name), unit, tz)
+        meta = ColMeta(polars_dtypes.get(col.name), unit, tz, ingress=source_ingress(col))
         blocks.append(Block(column, (col.name,), (discrete,), (meta,)))
     return Frame(tuple(blocks))
 
@@ -82,6 +85,8 @@ class Built:
     model: PortableModel | None = None
     transform_discrete: tuple[bool, ...] = ()
     hard_proba: bool = False
+    onnx_nodes: int = 0
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precision) -> Built:
@@ -102,6 +107,8 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
     ftype = DType.FLOAT32 if precision == "float32" else DType.FLOAT64
     graph = IRGraph()
     ctx = Context(graph, ftype, diagnostics, target=target, polars_input=is_polars(sample))
+    if target == "onnx-boundary" and schema.kind == "dataframe":
+        ctx.boundary = BoundaryBuilder(graph)
     frame = _schema_inputs(graph, schema, ctx, sample)
     try:
         out = compile_step(pipeline, frame, ctx)
@@ -139,7 +146,27 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
     diagnostics += legal_diags
     if not PortabilityReport(target, tuple(diagnostics)).ok:
         return failed()
+    metadata = _metadata(pipeline, hard_proba)
+    boundary_json = None
+    if ctx.boundary is not None:
+        used = {v.name for node in legal.nodes for v in node.inputs}
+        used |= {v.name for v in legal.outputs.values()}
+        legal.inputs = [  # chains extended by a later boundary op are dead
+            v for v in legal.inputs if not v.name.startswith(BOUNDARY_PREFIX) or v.name in used
+        ]
+        sources = {
+            c.name: ingress.source_type
+            for c in schema.columns
+            if (ingress := source_ingress(c)) is not None
+        }
+        boundary, boundary_diags = ctx.boundary.finalize(used, sources)
+        diagnostics += boundary_diags
+        if boundary is not None:
+            boundary_json = boundary.to_json()
+            metadata[BOUNDARY_KEY] = summary(boundary)
     onnx_bytes, opsets = emit(legal)
+    n_nodes = len(onnx.load_model_from_string(onnx_bytes).graph.node)
+    metadata["onnx_nodes"] = n_nodes
     manifest = BundleManifest(
         input_schema=schema,
         output_schema=output_schema,
@@ -148,9 +175,11 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
         precision=precision,
         opsets=opsets,
         classes=classes,
-        metadata=_metadata(pipeline, hard_proba),
+        metadata=metadata,
     )
-    return Built(diagnostics, PortableModel(onnx_bytes, manifest), discrete, hard_proba)
+    model = PortableModel(onnx_bytes, manifest, boundary_json=boundary_json)
+    details = {BOUNDARY_KEY: metadata[BOUNDARY_KEY]} if BOUNDARY_KEY in metadata else {}
+    return Built(diagnostics, model, discrete, hard_proba, n_nodes, details)
 
 
 def compile_pipeline(
@@ -164,6 +193,13 @@ def compile_pipeline(
     rtol: float,
 ) -> Compiled:
     """Compile and (unless ``verify == "none"``) verify; never raises for portability issues."""
+    if target == "split-auto":
+        from skiln.backend.partitioner import compile_split
+
+        report, split_model = compile_split(
+            pipeline, sample, precision=precision, verify=verify, atol=atol, rtol=rtol
+        )
+        return Compiled(report, split_model)
     built = build(pipeline, sample, target=target, precision=precision)
     diagnostics = built.diagnostics
     model = built.model
@@ -180,8 +216,29 @@ def compile_pipeline(
         )
         model.parity_report = parity
         diagnostics += parity_diags
-    report = PortabilityReport(target, tuple(diagnostics), precision)
+    diagnostics = [_with_split_hint(d) for d in diagnostics]
+    report = PortabilityReport(target, tuple(diagnostics), precision, built.details)
     return Compiled(report, model if report.ok else None)
+
+
+_SPLIT_CODES = (
+    DiagnosticCode.UNSUPPORTED_ESTIMATOR,
+    DiagnosticCode.UNSUPPORTED_POLARS_OP,
+    DiagnosticCode.BATCH_OP_REJECTED,
+    DiagnosticCode.UDF_REJECTED,
+    DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+)
+
+
+def _with_split_hint(d: Diagnostic) -> Diagnostic:
+    """Errors split-auto can route around name it (it runs the step in Python)."""
+    if d.severity is not Severity.ERROR or d.code not in _SPLIT_CODES:
+        return d
+    hint = d.fix_hint or ""
+    if "split-auto" in hint or hint.startswith("fit the pipeline"):
+        return d
+    extra = "or target='split-auto' to run this step in Python before the ONNX graph"
+    return replace(d, fix_hint=f"{hint}; {extra}" if hint else extra[3:])
 
 
 def _wire_outputs(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import warnings
 from dataclasses import replace
 from typing import Any
@@ -377,3 +378,28 @@ def test_object_values_beyond_float32_are_rejected_for_float32_columns() -> None
     for big in (np.float64(1e300), 10**39):
         with pytest.raises(skiln.InputValidationError, match=r"\(float32\) has finite values"):
             _coerce(np.array([big], dtype=object), col)
+
+
+_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_MST = datetime.timezone(-datetime.timedelta(hours=7))
+_US_PER_DAY = 86_400 * 10**6
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # 0001-01-01 00:00+05:30 is 0000-12-31 18:30 UTC (before datetime.min)
+        (datetime.datetime(1, 1, 1, tzinfo=_IST), -719162 * _US_PER_DAY - 19_800 * 10**6),
+        # 9999-12-31 23:59:59.999999-07:00 is 10000-01-01 06:59:59.999999 UTC (past .max)
+        (
+            datetime.datetime(9999, 12, 31, 23, 59, 59, 999_999, tzinfo=_MST),
+            2_932_897 * _US_PER_DAY + (6 * 3600 + 59 * 60 + 59) * 10**6 + 999_999,
+        ),
+    ],
+)
+def test_aware_datetimes_at_the_calendar_edges_convert_exactly(
+    value: datetime.datetime, expected: int
+) -> None:
+    """astimezone(UTC) overflows at years 1 and 9999; subtracting an aware epoch does not."""
+    col = ColumnSchema("t", DType.INT64, True, "datetime[us]")
+    assert _coerce(np.array([value], dtype=object), col).tolist() == [expected]
