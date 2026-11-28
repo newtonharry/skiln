@@ -33,6 +33,7 @@ def exports(est: Any, sample: Any, *, exact: bool = False, **kw: Any) -> Portabl
     """Export ``est`` (parity-checked on ``sample``) and compare again independently."""
     model = skiln.export(est, sample, **kw)
     assert model.parity_report is not None and model.parity_report["passed"]
+    assert model.parity_report["fuzz_white_box_error"] is None
     task = model.manifest.task
     if task == "transform":
         assert_close(model.transform(sample), est.transform(sample), exact=exact)

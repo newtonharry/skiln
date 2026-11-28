@@ -65,6 +65,9 @@ opsets:     ai.onnx:21, ai.onnx.ml:5
 The fuzzer is deterministic (fixed seed, fixed row budget). Each probe row is a sample
 row with one column replaced: NaN, +-inf, -0.0, values far outside the sample range,
 int32/int64 extremes, unseen, empty, padded (`"  val\t"`) and re-cased strings, nulls.
+On wide tables the column budget is spread so every kind of probe (NaN, out of range,
+inf, zero) reaches some columns. Values a pandas `category` column cannot hold are
+dropped, never coerced to NaN.
 It also reads the fitted pipeline: every tree split threshold `t` is probed at
 `t +- 1e-12`, `nextafter(t, +-inf)`, `t` and the float32 values either side of it (mapped
 back to raw columns through imputers and affine scalers), plus NaN on every split
@@ -79,14 +82,19 @@ Discrete outputs (labels, one-hot, codes) must match exactly; continuous ones wi
 probabilities are within `1e-7` are counted as near ties (labels are still compared).
 `model.parity_report` records `mode`, `rows_checked`, `fuzz_rows_generated`,
 `fuzz_rows_checked`, `fuzz_rows_skipped_domain`, per-check `max_abs_error`,
-`max_rel_error`, `exact_match`, `near_tie_rows`, and `passed`.
+`max_rel_error`, `exact_match`, `near_tie_rows`, and `passed`. If reading the fitted
+pipeline fails, the remaining checks still run, `fuzz_white_box_error` says why and the
+report carries an `SKL007` warning. `atol` and `rtol` must be finite numbers `>= 0`, and
+the sample needs at least one row (`SKL009` otherwise).
 
 On a mismatch, `SKL007` carries a shrunk counterexample: one input row that fails on its
 own, the columns that trigger it (the others reset to a passing sample row), the
 expected and actual outputs, and, for a `Pipeline` (also inside
 `TransformedTargetRegressor`), the first step that diverges, found by bisecting over
 prefixes `pipe[:k]` and, where a prefix cannot be compiled alone, by compiling single
-steps on scikit-learn's own intermediate data:
+steps on scikit-learn's own intermediate data. A step that matches on scikit-learn's exact
+input is not blamed: the bisection note then says the drift came from earlier steps
+(within tolerance there) and crossed a boundary in that step:
 
 ```text
 ERROR   SKL007 compiled model differs from the source pipeline (atol=1e-05, rtol=1e-05): adversarial.predict: 2 of 42 row(s) differ ...

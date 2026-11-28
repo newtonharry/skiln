@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from skiln.ir.schema import is_pandas, is_polars
+from skiln.ir.schema import is_null, is_pandas, is_polars
 from skiln.ir.types import InputSchema
 
 
@@ -112,7 +112,16 @@ def _makers(sample: Any, schema: InputSchema, columns: list[list[Any]]) -> list[
         pd = importlib.import_module("pandas")
 
         def pandas_column(name: str) -> Maker:
-            return lambda vals: pd.Series(vals, dtype=sample[name].dtype)
+            dtype = sample[name].dtype
+
+            def make(vals: list[Any]) -> Any:
+                if isinstance(dtype, pd.CategoricalDtype):  # pandas would coerce to NaN
+                    outside = [v for v in vals if not is_null(v) and v not in dtype.categories]
+                    if outside:
+                        raise ValueError(f"{outside[0]!r} is not a category of {name!r}")
+                return pd.Series(vals, dtype=dtype)
+
+            return make
 
         return [pandas_column(name) for name in schema.names]
     if is_polars(sample):

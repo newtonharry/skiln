@@ -19,7 +19,9 @@ failing row points at one column. Probes come from two places:
 
 Structural rows add an all-null row, all-True/all-False booleans and an exact duplicate.
 The row budget is fixed (about 120 rows) and the choice of base rows uses a fixed seed,
-so the same pipeline and sample always produce the same batch.
+so the same pipeline and sample always produce the same batch. Column probes are taken
+round-robin, one rank at a time; each column's first ``LEAD`` probes are rotated by its
+index so that a wide table still gets NaN, out-of-range, infinite and zero probes.
 
 ``in_domain`` then drops rows the fitted pipeline itself rejects (e.g. NaN without an
 imputer, unknown categories with ``handle_unknown="error"``, Box-Cox on ``x <= 0``):
@@ -38,12 +40,16 @@ from typing import Any
 
 import numpy as np
 
-from skiln.ir.schema import is_pandas, is_polars
+from skiln.ir.schema import is_null, is_pandas, is_polars
 from skiln.ir.types import DType, InputSchema
 from skiln.verify.batch import build, cells, n_rows, take
 
 SEED = 2026
 COLUMN_BUDGET = 56
+LEAD = 6
+"""Each column's first ``LEAD`` probes are rotated by its index, so a wide table spreads
+its column budget over NaN, out-of-range, infinite and zero probes instead of spending it
+all on NaN."""
 WHITE_BOX_BUDGET = 56
 MAX_BASE_ROWS = 32
 EPS = 1e-12
@@ -124,12 +130,6 @@ def _native(sample: Any, name: str, j: int) -> tuple[Any, list[Any]]:
     return arr.dtype, list(arr[:, j])
 
 
-def _is_null(v: Any) -> bool:
-    if v is None or type(v).__name__ == "NAType":
-        return True
-    return isinstance(v, float | np.floating) and math.isnan(v)
-
-
 def _int_bounds(dtype: Any) -> tuple[int, int]:
     name = str(getattr(dtype, "numpy_dtype", dtype))
     name = {"UInt8": "uint8", "UInt16": "uint16", "UInt32": "uint32", "UInt64": "uint64"}.get(
@@ -146,13 +146,13 @@ def _columns(sample: Any, schema: InputSchema) -> list[_Column]:
     out = []
     for j, col in enumerate(schema.columns):
         dtype, raw = _native(sample, col.name, j)
-        present = [v for v in raw if not _is_null(v)]
+        present = [v for v in raw if not is_null(v)]
         dname = str(dtype)
         null: Any = math.nan
         if col.dtype is DType.STRING:
             kind = "s"
             nullable = col.nullable and not (isinstance(dtype, np.dtype) and dtype.kind == "U")
-            nulls = [v for v in raw if _is_null(v)]
+            nulls = [v for v in raw if is_null(v)]
             if is_polars(sample) or any(v is None for v in nulls):
                 null = None  # match the null representation the pipeline was fitted on
         elif col.dtype is DType.BOOL:
@@ -182,7 +182,8 @@ def _float_stats(values: np.ndarray[Any, Any]) -> tuple[float, float, float, flo
 
 
 def _column_probes(j: int, col: _Column) -> list[Probe]:
-    """Probes for column ``j``, most important first (the budget keeps a prefix)."""
+    """Probes for column ``j``, most important first (the budget keeps a prefix; see
+    ``LEAD``)."""
     vals: list[tuple[Any, str]] = []
     if col.nullable:
         vals.append((col.null, "null" if col.kind != "f" else "nan"))
@@ -190,9 +191,9 @@ def _column_probes(j: int, col: _Column) -> list[Probe]:
         lo, hi, med, q1, q3 = _float_stats(col.values)
         span = max(hi - lo, 1.0)
         vals += [
-            (math.inf, "inf"), (-math.inf, "-inf"), (lo, "min"), (hi, "max"),
-            (lo - 10 * span, "below_range"), (hi + 10 * span, "above_range"),
-            (-0.0, "-0.0"), (0.0, "zero"), (med, "median"), (EPS, "tiny"),
+            (hi + 10 * span, "above_range"), (lo - 10 * span, "below_range"),
+            (math.inf, "inf"), (-math.inf, "-inf"), (-0.0, "-0.0"), (0.0, "zero"),
+            (lo, "min"), (hi, "max"), (med, "median"), (EPS, "tiny"),
             (q1, "q25"), (q3, "q75"), (1e12, "huge"), (-1e12, "-huge"), (-EPS, "-tiny"),
         ]  # fmt: skip
     elif col.kind == "i":
@@ -216,7 +217,10 @@ def _column_probes(j: int, col: _Column) -> list[Probe]:
             recased = top.upper() if top.upper() != top else top.lower()
             vals += [(f"  {top}\t", "whitespace"), (recased, "case")]
         vals += [(v, "seen") for v in seen]
-    return _dedupe([Probe(j, v, k) for v, k in vals])
+    probes = _dedupe([Probe(j, v, k) for v, k in vals])
+    lead, rest = probes[:LEAD], probes[LEAD:]
+    k = j % len(lead) if lead else 0
+    return lead[k:] + lead[:k] + rest
 
 
 def _dedupe(probes: list[Probe]) -> list[Probe]:
@@ -385,14 +389,15 @@ def _column_transformer(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap
 
 
 def _feature_union(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
-    out: list[_Affine | None] = []
+    out: list[_Affine | None] | None = []
     weights = est.transformer_weights or {}
     for name, trans in est.transformer_list:
         if isinstance(trans, str) and trans == "drop":
             continue
-        sub = _walk(trans, in_map, h)
-        if sub is None:
-            return None
+        sub = _walk(trans, in_map, h)  # every branch is harvested, even after an unknown one
+        if sub is None or out is None:
+            out = None
+            continue
         if name in weights:
             sub = _scaled(sub, weights[name], 0.0)
             assert sub is not None
@@ -434,12 +439,13 @@ def _imputer(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
     if in_map is None:
         return _unknown(est)
     mv = est.missing_values
-    if isinstance(mv, int | float) and not isinstance(mv, bool) and not math.isnan(mv):
+    number = isinstance(mv, int | float | np.integer | np.floating)
+    if number and not isinstance(mv, bool | np.bool_) and not math.isnan(mv):
         for aff in in_map:
             h.add(h.numeric(aff, [float(mv)], "missing_value"))
     stats = np.asarray(est.statistics_)
     keep = [
-        est.keep_empty_features or not _is_null(s) for s in stats
+        est.keep_empty_features or not is_null(s) for s in stats
     ]  # dropped all-missing features
     out: list[_Affine | None] = [m for m, k in zip(in_map, keep, strict=False) if k]
     if est.add_indicator:
@@ -454,11 +460,11 @@ def _encoder(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
             if aff is None:
                 continue
             col = h.columns[aff.col]
-            values = [c for c in cats if not _is_null(c)][:6]
-            values += [c for c in (rare if rare is not None else []) if not _is_null(c)][:4]
+            values = [c for c in cats if not is_null(c)][:6]
+            values += [c for c in (rare if rare is not None else []) if not is_null(c)][:4]
             if col.kind == "s" and aff.a == 1 and aff.b == 0:
                 probes = [Probe(aff.col, str(c), "category") for c in values]
-                if any(_is_null(c) for c in cats):
+                if any(is_null(c) for c in cats):
                     probes += h.nan(aff)
                 h.add(probes)
             elif col.kind in "fi":
@@ -606,8 +612,10 @@ def _trees(est: Any, in_map: FeatureMap, h: _Harvest) -> None:
 
 def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEED) -> FuzzBatch:
     """The adversarial batch for ``pipeline`` (deterministic for a given ``seed``)."""
-    columns = _columns(sample, schema)
     n_sample = n_rows(sample)
+    if n_sample == 0:  # infer_schema rejects empty samples; nothing to perturb
+        return FuzzBatch(take(sample, []), [])
+    columns = _columns(sample, schema)
     n_base = max(1, min(MAX_BASE_ROWS, n_sample))
     bases = [cells(sample, schema, i) for i in range(n_base)]
     rng = np.random.default_rng(seed)
@@ -617,7 +625,7 @@ def generate(pipeline: Any, sample: Any, schema: InputSchema, *, seed: int = SEE
     white_box_error = None
     try:
         _walk(pipeline, [_Affine(j) for j in range(len(columns))], harvest)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
         # shortcut: an unexpected fitted layout loses the white-box probes (reported in
         # parity_report["fuzz_white_box_error"]) instead of failing the export
         white_box_error = f"{type(exc).__name__}: {exc}"

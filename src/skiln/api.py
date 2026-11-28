@@ -7,6 +7,8 @@ inside ``export``/``check``.
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -43,6 +45,7 @@ def export(
     from skiln.compiler import compile_pipeline
 
     _check_args(target, precision, verify)
+    atol, rtol = _tolerance("atol", atol), _tolerance("rtol", rtol)
     compiled = compile_pipeline(
         pipeline, sample, target=target, precision=precision, verify=verify, atol=atol, rtol=rtol
     )
@@ -73,6 +76,7 @@ def check(
     from skiln.compiler import compile_pipeline
 
     _check_args(target, precision, verify)
+    atol, rtol = _tolerance("atol", atol), _tolerance("rtol", rtol)
     return compile_pipeline(
         pipeline, sample, target=target, precision=precision, verify=verify, atol=atol, rtol=rtol
     ).report
@@ -85,6 +89,14 @@ def _check_args(target: str, precision: str, verify: str) -> None:
         raise ValueError(f"precision must be one of {list(PRECISIONS)}, got {precision!r}")
     if verify not in VERIFY_MODES:
         raise ValueError(f"verify must be one of {list(VERIFY_MODES)}, got {verify!r}")
+
+
+def _tolerance(name: str, value: Any) -> float:
+    """``value`` as a finite float >= 0 (the parity report must stay strict JSON)."""
+    real = isinstance(value, numbers.Real) and not isinstance(value, bool)
+    if not real or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    return float(value)
 
 
 def load(

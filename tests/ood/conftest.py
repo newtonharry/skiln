@@ -84,6 +84,9 @@ def run_ood_parity(pipe: Any, probe: Any) -> list[Parity]:
     report = model.parity_report
     assert report is not None and report["passed"] and report["mode"] == "adversarial"
     assert report["fuzz_rows_checked"] > 0
+    assert report["fuzz_white_box_error"] is None
+    assert prep_model.parity_report is not None
+    assert prep_model.parity_report["fuzz_white_box_error"] is None
     is_classifier = hasattr(pipe, "classes_")
     results.append(
         compare("predict", pipe.predict(probe), model.predict(probe), exact=is_classifier)

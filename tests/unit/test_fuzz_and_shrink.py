@@ -6,10 +6,14 @@ Seeded bugs are planted in skiln's compiler (never in the fitted model) with
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import math
 import subprocess
 import sys
 import textwrap
+import warnings
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -21,7 +25,7 @@ from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
-from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline, make_pipeline
 from sklearn.preprocessing import (
     Binarizer,
     FunctionTransformer,
@@ -354,7 +358,10 @@ def _clipping_scaler(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(walker._TRANSFORMERS, "StandardScaler", clipped)
 
 
-SEEDED = {"strip": (_strip_and_case_fold_lookup, "state"), "numeric": (_clipping_scaler, "km")}
+SEEDED = {
+    "strip": (_strip_and_case_fold_lookup, {"state"}),
+    "numeric": (_clipping_scaler, {"km", "weight"}),  # the seeded scaler clips both
+}
 
 
 @pytest.mark.parametrize("bug", list(SEEDED))
@@ -363,7 +370,7 @@ def test_seeded_multi_step_bug_is_caught_bisected_and_shrunk(
 ) -> None:
     pipe, df = _three_step()
     assert skiln.check(pipe, df).ok  # the clean compiler passes verify="adversarial"
-    plant, trigger = SEEDED[bug]
+    plant, triggers = SEEDED[bug]
     plant(monkeypatch)
     assert skiln.check(pipe, df, verify="sample").ok  # the sample alone misses it
     report = skiln.check(pipe, df)
@@ -375,7 +382,8 @@ def test_seeded_multi_step_bug_is_caught_bisected_and_shrunk(
     cx = error.counterexample
     assert cx is not None
     assert cx["first_failing_step"] == "prep2_buggy (ColumnTransformer)"
-    assert cx["trigger_columns"] == [trigger]
+    (trigger,) = cx["trigger_columns"]
+    assert trigger in triggers
     assert set(cx["row"]) == {"km", "weight", "state"}
     assert cx["output"] == "predict" and cx["max_abs_error"] > 1e-3
     text = report.format()
@@ -401,7 +409,7 @@ def test_bisection_inside_transformed_target_regressor(monkeypatch: pytest.Monke
     assert error.provenance is not None
     assert error.provenance.step_path == ("regressor", "prep2_buggy")
     assert error.counterexample is not None
-    assert error.counterexample["trigger_columns"] == ["km"]
+    assert error.counterexample["trigger_columns"] in (["km"], ["weight"])
 
 
 def test_shrinker_falls_back_when_steps_cannot_be_compiled_alone(
@@ -498,3 +506,212 @@ def test_missing_mask_rejects_strings_and_overflow(missing: Any) -> None:
     (error,) = skiln.check(imputer, X, verify="none").errors
     assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR
     assert "cannot match numeric columns" in error.message
+
+
+# ============================================================================ M2 review fixes
+
+WIDE = np.random.default_rng(11).normal(size=(120, 50)) * np.linspace(0.5, 20, 50)
+WIDE_Y = WIDE @ np.linspace(-1, 1, 50)
+
+
+def test_wide_float_table_gets_nan_and_finite_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With 50 float columns, NaN/inf must not use up the column budget: a finite-only
+    pipeline still gets in-domain out-of-range rows, odd batches and catches clipping."""
+    pipe = make_pipeline(StandardScaler(), Ridge()).fit(WIDE, WIDE_Y)
+    fuzz = _fuzz(pipe, WIDE)
+    kinds = Counter(fuzz.kinds)
+    assert kinds["nan"] >= 5
+    assert kinds["above_range"] >= 5 and kinds["below_range"] >= 5
+    nan_cols = {int(c) for c in np.flatnonzero(np.isnan(fuzz.rows).any(axis=0))}
+    assert len(nan_cols) >= 5 and max(nan_cols) >= 25  # spread across the table
+
+    report = skiln.export(pipe, WIDE).parity_report
+    assert report is not None and report["passed"]
+    assert report["fuzz_rows_checked"] >= 20
+    assert {"odd_batch_3", "odd_batch_7"} <= set(report["batches"])
+
+    _clipping_scaler(monkeypatch)
+    assert skiln.check(pipe, WIDE, verify="sample").ok  # the sample alone misses it
+    (error,) = skiln.check(pipe, WIDE).errors
+    assert error.code is DiagnosticCode.PARITY_FAILURE and "adversarial" in error.message
+
+
+def test_pandas_category_columns_never_coerce_probes_to_nan() -> None:
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame(
+        {
+            "state": pd.Categorical(rng.choice(["NSW", "VIC", "QLD"], 60)),
+            "n": pd.Series(  # the first 32 rows (the fuzzer's base rows) have no nulls
+                [*rng.choice([1, 2], 32), *rng.choice([1, 2, None], 28)], dtype="category"
+            ),
+        }
+    )
+    ct = ColumnTransformer(
+        [("oh", OneHotEncoder(handle_unknown="ignore"), ["state"]), ("imp", SimpleImputer(), ["n"])]
+    ).fit(df)
+    schema = _schema(ct, df)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fuzz = generate(ct, df, schema)
+    assert [str(w.message) for w in caught] == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = generate(ct, df, schema)
+    assert again.kinds == fuzz.kinds
+    assert list(fuzz.rows.dtypes) == list(df.dtypes)
+    state, n = fuzz.rows["state"], fuzz.rows["n"]
+    assert set(state.dropna()) <= {"NSW", "VIC", "QLD"} and set(n.dropna()) <= {1, 2}
+    kinds = np.array(fuzz.kinds)
+    assert set(kinds[state.isna().to_numpy()]) <= {"null", "all_null"}
+    assert set(kinds[n.isna().to_numpy()]) <= {"nan", "all_null"}
+    assert not {"unseen", "whitespace", "empty", "inf", "above_range"} & set(fuzz.kinds)
+    assert {"null", "nan", "seen", "min", "max"} <= set(fuzz.kinds)
+
+
+def _union(order: list[str]) -> Any:
+    branches = {
+        "fn": FunctionTransformer(np.log1p),
+        "kb": KBinsDiscretizer(n_bins=4, encode="ordinal", strategy="uniform"),
+    }
+    return FeatureUnion([(name, branches[name]) for name in order])
+
+
+@pytest.mark.parametrize("order", [["fn", "kb"], ["kb", "fn"]])
+def test_feature_union_harvests_every_branch(order: list[str]) -> None:
+    sample = np.abs(X) + 0.1
+    union = _union(order).fit(sample)
+    fuzz = _fuzz(union, sample)
+    edges = union.transformer_list[order.index("kb")][1].bin_edges_[0]
+    assert "bin_edge" in fuzz.kinds
+    col = fuzz.rows[[k == "bin_edge" for k in fuzz.kinds], 0]
+    assert any((np.abs(col - e) <= 1e-11).any() for e in edges[1:-1])
+
+
+def test_sub_tolerance_upstream_drift_is_not_blamed_on_the_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 2e-6 drift in the scaler is within atol, but crosses a tree threshold: the tree
+    matches on scikit-learn's exact input, so it must not be named the failing step."""
+    pipe = Pipeline(
+        [("sc", StandardScaler()), ("tree", DecisionTreeRegressor(max_depth=5, random_state=0))]
+    ).fit(X, Y)
+    assert skiln.check(pipe, X).ok
+    original = walker._TRANSFORMERS["StandardScaler"]
+
+    def drifting(est: Any, frame: Any, ctx: Any) -> Any:
+        shifted = copy.copy(est)
+        shifted.mean_ = est.mean_ - 2e-6 * est.scale_  # output = exact + 2e-6
+        return original(shifted, frame, ctx)
+
+    monkeypatch.setitem(walker._TRANSFORMERS, "StandardScaler", drifting)
+    (error,) = skiln.check(pipe, X).errors
+    cx = error.counterexample
+    assert cx is not None
+    assert cx["first_failing_step"] is None
+    assert error.provenance is not None and error.provenance.step_path == ()
+    assert "pipe[:2] diverges while pipe[:1] is within tolerance" in cx["bisection"]
+    assert "'tree' matches on scikit-learn's exact input" in cx["bisection"]
+
+
+@pytest.mark.parametrize("frame", ["numpy", "pandas", "polars"])
+def test_empty_sample_is_a_schema_error(frame: str) -> None:
+    full: Any = {
+        "numpy": X,
+        "pandas": pd.DataFrame(X, columns=["a", "b", "c"]),
+        "polars": pl.DataFrame(X, schema=["a", "b", "c"]),
+    }[frame]
+    empty = full[:0] if frame != "pandas" else full.iloc[:0]
+    est = LinearRegression().fit(full, Y)
+    report = skiln.check(est, empty)
+    (error,) = report.errors
+    assert error.code is DiagnosticCode.SCHEMA_ERROR and "no rows" in error.message
+    with pytest.raises(skiln.PortabilityError, match="no rows"):
+        skiln.export(est, empty)
+    fuzz = generate(est, empty, _schema(est, full))  # defensive: no crash, no rows
+    assert fuzz.n_rows == 0 and type(fuzz.rows) is type(empty)
+
+
+@pytest.mark.parametrize(
+    "tol", [math.nan, math.inf, -math.inf, -1e-9, True, "1e-5", None, np.float32(np.nan)]
+)
+@pytest.mark.parametrize("name", ["atol", "rtol"])
+def test_invalid_tolerances_are_rejected(name: str, tol: Any) -> None:
+    est = LinearRegression().fit(X, Y)
+    for entry in (skiln.export, skiln.check):
+        with pytest.raises(ValueError, match=f"{name} must be a finite number >= 0"):
+            entry(est, X, **{name: tol})
+
+
+def test_numpy_tolerances_are_accepted_and_saved(tmp_path: Any) -> None:
+    est = LinearRegression().fit(X, Y)
+    model = skiln.export(est, X, atol=np.int64(0), rtol=np.float32(1e-4), to=tmp_path / "m")
+    assert model.parity_report is not None
+    assert model.parity_report["atol"] == 0.0 and type(model.parity_report["atol"]) is float
+    assert skiln.load(tmp_path / "m").parity_report == model.parity_report
+
+
+def test_legalizer_rejects_clip_bounds_that_overflow_float() -> None:
+    from skiln.backend.legalizer import legalize
+
+    g = IRGraph()
+    x = g.input("x", DType.FLOAT64, ("N", 1))
+    g.output("y", g.op("Clip", x, min=10**400, max=None))
+    _, diagnostics = legalize(g, "onnx-strict")
+    (diag,) = diagnostics
+    assert diag.severity is Severity.ERROR and "Clip bound" in diag.message
+
+
+@pytest.mark.parametrize("missing", [np.int64(-999), np.float32(-999.0)])
+def test_numpy_scalar_missing_values_are_probed(missing: Any) -> None:
+    ints = np.random.default_rng(2).integers(0, 50, size=(100, 2))
+    ints[::7, 0] = -999
+    sample = ints if isinstance(missing, np.integer) else ints.astype(np.float64)
+    imputer = SimpleImputer(missing_values=missing, strategy="median").fit(sample)
+    fuzz = _fuzz(imputer, sample)
+    probed = fuzz.rows[[k == "missing_value" for k in fuzz.kinds]]
+    assert len(probed) and (probed == -999).any(axis=1).all()
+
+
+def test_unknown_regressor_status_is_not_blamed_on_the_target_transform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import skiln.compiler
+
+    df, y = _freight()
+    inner, _ = _three_step()
+    ttr = TransformedTargetRegressor(regressor=inner, func=np.log1p, inverse_func=np.expm1)
+    ttr.fit(df, y.clip(lower=0))
+    _clipping_scaler(monkeypatch)
+    original = skiln.compiler.build
+
+    def regressor_uncompilable(est: Any, *args: Any, **kw: Any) -> Any:
+        built = original(est, *args, **kw)
+        return dataclasses.replace(built, model=None) if est is ttr.regressor_ else built
+
+    monkeypatch.setattr(skiln.compiler, "build", regressor_uncompilable)
+    (error,) = skiln.check(ttr, df).errors
+    cx = error.counterexample
+    assert cx is not None and cx["first_failing_step"] is None
+    assert cx["bisection"] == (
+        "regressor could not be compiled alone to isolate against target transform"
+    )
+
+
+def test_white_box_harvest_failure_is_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skiln.verify import fuzz
+
+    pipe = make_pipeline(StandardScaler(), DecisionTreeRegressor(max_depth=3)).fit(X, Y)
+    assert skiln.export(pipe, X).parity_report["fuzz_white_box_error"] is None  # type: ignore[index]
+
+    def broken(est: Any, in_map: Any, h: Any) -> Any:
+        raise KeyError("seeded harvester bug")
+
+    monkeypatch.setitem(fuzz._WALKERS, "StandardScaler", broken)
+    report = skiln.check(pipe, X)
+    assert report.ok
+    (warning,) = report.warnings
+    assert warning.code is DiagnosticCode.PARITY_FAILURE and warning.severity is Severity.WARNING
+    assert "seeded harvester bug" in warning.message
+    model = skiln.export(pipe, X)
+    assert model.parity_report is not None and model.parity_report["passed"]
+    assert "seeded harvester bug" in model.parity_report["fuzz_white_box_error"]

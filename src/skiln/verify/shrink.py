@@ -10,6 +10,8 @@
    row. A prefix that cannot be compiled on its own (e.g. it outputs strings) is
    skipped; if that leaves a range of steps, each step in the range is compiled alone
    on scikit-learn's own intermediate data, and the first one that diverges is blamed.
+   A step is never blamed if it matches on scikit-learn's exact input: then the
+   divergence is sub-tolerance drift upstream that the step crossed or amplified.
 
 Nothing here raises: when a stage cannot run, the counterexample keeps what is known.
 """
@@ -191,7 +193,13 @@ class _Bisector:
         path: tuple[str, ...] = ()
         if type(est).__name__ == "TransformedTargetRegressor":
             est, path = est.regressor_, ("regressor",)
-            if self.status(est, row, sample) == "pass":
+            reg_status = self.status(est, row, sample)
+            if reg_status == "unknown":
+                return (
+                    None,
+                    "regressor could not be compiled alone to isolate against target transform",
+                )
+            if reg_status == "pass":
                 trans = pipeline.transformer_
                 return Provenance(("transformer",), type(trans).__name__), (
                     "regressor matches; the target inverse transform diverges"
@@ -222,6 +230,13 @@ class _Bisector:
         if skipped:
             note += f"; {', '.join(f'pipe[:{k}]' for k in skipped)} cannot be compiled alone"
         culprit = hi - 1 if hi - lo == 1 else None
+        if culprit is not None and lo > 0 and self.isolated(est, culprit, row, sample) == "pass":
+            name = steps[culprit][0]
+            return None, (
+                f"pipe[:{hi}] diverges while pipe[:{lo}] is within tolerance, and {name!r} "
+                f"matches on scikit-learn's exact input (sub-tolerance drift from pipe[:{lo}] "
+                f"crossed a boundary or was amplified in {name!r})"
+            )
         if culprit is None:  # isolate each step of the range on scikit-learn's own inputs
             for i in range(lo, hi):
                 if self.isolated(est, i, row, sample) == "fail":

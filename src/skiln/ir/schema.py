@@ -61,6 +61,10 @@ def infer_schema(
     """The input schema for ``sample`` plus diagnostics; ``None`` if no schema is possible."""
     float_dtype = DType.FLOAT32 if precision == "float32" else DType.FLOAT64
     diagnostics: list[Diagnostic] = []
+    if (is_pandas(sample) or is_polars(sample) or isinstance(sample, np.ndarray)) and (
+        len(sample.shape) == 2 and sample.shape[0] == 0
+    ):
+        return None, [_error("sample has no rows", "pass at least one representative row")]
     if is_pandas(sample) or is_polars(sample):
         reader = _pandas_column if is_pandas(sample) else _polars_column
         names = list(sample.columns)
@@ -185,14 +189,14 @@ def _int64_problem(values: Any) -> str | None:
     return None
 
 
-def _is_null(v: object) -> bool:
+def is_null(v: object) -> bool:
     if v is None or type(v).__name__ == "NAType":
         return True
     return isinstance(v, float | np.floating) and math.isnan(v)
 
 
 def _object_column(values: Any, float_dtype: DType) -> Column:
-    present = [v for v in values if not _is_null(v)]
+    present = [v for v in values if not is_null(v)]
     if not present:
         return DType.STRING, True, "cannot infer a dtype from an all-null or empty object column"
     if all(isinstance(v, str) for v in present):

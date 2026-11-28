@@ -282,6 +282,18 @@ def verify(
             )
         )
     passed = all(c.passed for c in checks) and not diagnostics
+    if white_box_error is not None:
+        diagnostics.append(
+            Diagnostic(
+                DiagnosticCode.PARITY_FAILURE,
+                Severity.WARNING,
+                "adversarial verification ran without white-box probes (split thresholds, "
+                f"bin edges, categories): harvesting the fitted pipeline failed: {white_box_error}",
+                Provenance((), "pipeline"),
+                "report a skiln bug with this message; the parity checks that ran still passed "
+                "or failed on their own",
+            )
+        )
     sizes = {name: n_rows(batch) for name, batch in batches}
     report = {
         "mode": mode,

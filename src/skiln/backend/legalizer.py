@@ -270,7 +270,11 @@ def _clip(lw: _Lowering, node: IRNode) -> None:
         number = isinstance(b, int | float | np.integer | np.floating)
         if isinstance(b, bool | np.bool_) or not number:
             raise _Unsupported(f"Clip bound {b!r} is not a number")
-        if math.isnan(float(b)):
+        try:
+            value = float(b)
+        except OverflowError:
+            raise _Unsupported("Clip bound is too large for a float") from None
+        if math.isnan(value):
             raise _Unsupported("Clip bounds must not be NaN")
     bounds = [None if b is None else lw.const(b, x.dtype) for b in (lo, hi)]
     lw.emit("Clip", [x, *bounds], out=out)

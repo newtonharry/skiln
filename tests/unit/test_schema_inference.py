@@ -177,7 +177,6 @@ def test_duplicate_dataframe_columns_are_a_schema_error() -> None:
     "sample",
     [
         pd.DataFrame({"a": pd.Series([None, np.nan], dtype=object)}),
-        pd.DataFrame({"a": pd.Series([], dtype=object)}),
         np.array([[None], [None]], dtype=object),
     ],
 )
@@ -186,6 +185,14 @@ def test_object_columns_without_values_have_no_inferable_dtype(sample: object) -
     assert schema is None
     assert [d.code for d in diags] == [DiagnosticCode.SCHEMA_ERROR]
     assert "all-null or empty object column" in diags[0].message
+
+
+def test_zero_row_samples_are_rejected_before_dtype_inference() -> None:
+    schema, diags = infer_schema(pd.DataFrame({"a": pd.Series([], dtype=object)}), None, "float64")
+    assert schema is None
+    assert [(d.code, d.message) for d in diags] == [
+        (DiagnosticCode.SCHEMA_ERROR, "sample has no rows")
+    ]
 
 
 def test_float32_nan_in_an_object_column_is_a_null() -> None:
