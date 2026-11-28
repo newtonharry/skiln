@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 
 from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, Severity
-from skiln.ir.schema import is_pandas
+from skiln.ir.schema import is_pandas, is_polars
 from skiln.ir.types import Provenance
 from skiln.runtime.model import PortableModel
 from skiln.verify.batch import head, n_rows, take
@@ -72,11 +72,27 @@ class Check:
         }
 
 
+def nan_as_null(df: Any) -> Any:
+    """A Polars frame with NaN in float columns replaced by null.
+
+    The serving runtime cannot tell NaN from null in a float column (both arrive as NaN),
+    and compiled Polars steps read a missing float as null; verification checks what
+    serving will see.
+    """
+    import importlib
+
+    pl = importlib.import_module("polars")
+    floats = [n for n, d in df.schema.items() if d in (pl.Float64, pl.Float32)]
+    return df.with_columns(pl.col(floats).fill_nan(None)) if floats else df
+
+
 def _json_float(x: float) -> float | str:
     return float(x) if math.isfinite(x) else repr(float(x))
 
 
 def _dense(x: Any) -> np.ndarray[Any, Any]:
+    if hasattr(x, "collect") and not hasattr(x, "to_numpy"):  # a Polars LazyFrame
+        x = x.collect()
     if hasattr(x, "toarray"):
         x = x.toarray()
     if hasattr(x, "to_numpy"):
@@ -141,8 +157,10 @@ def compare(
 def _nan_mask(arr: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
     if arr.dtype.kind == "f":
         return np.isnan(arr)
-    if arr.dtype.kind == "O":
-        flat = [isinstance(v, float | np.floating) and math.isnan(v) for v in arr.ravel()]
+    if arr.dtype.kind == "O":  # None: a Polars null in an object column
+        flat = [
+            v is None or (isinstance(v, float | np.floating) and math.isnan(v)) for v in arr.ravel()
+        ]
         return np.array(flat, dtype=bool).reshape(arr.shape)
     return np.zeros(arr.shape, dtype=bool)
 
@@ -218,6 +236,8 @@ def verify(
     if schema.kind == "dataframe":  # extra / reordered columns, as infer_schema accepts them
         cols = list(schema.names)
         sample = sample[cols] if is_pandas(sample) else sample.select(cols)
+    if is_polars(sample):
+        sample = nan_as_null(sample)
     outs = outputs(task, hard_proba, transform_discrete)
     batches: list[tuple[str, Any]] = [("sample", sample), ("single_row", head(sample, 1))]
     fuzz_generated = fuzz_checked = 0

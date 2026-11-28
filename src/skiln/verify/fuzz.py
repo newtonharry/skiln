@@ -8,9 +8,10 @@ failing row points at one column. Probes come from two places:
   0, +-1 and int32/int64-scale values for integers; True/False for booleans; seen,
   unseen (``"__skiln_unseen__"``), empty, padded (``"  val\\t"``), re-cased and null
   strings.
-- **The fitted pipeline** (white box): every tree split threshold ``t`` as ``t +- 1e-12``,
-  ``nextafter(t, +-inf)``, ``t`` and, for trees that compare float32 X, the float32
-  values on either side of ``t``; NaN on every split feature; encoder categories
+- **The fitted pipeline** (white box): every tree split threshold ``t`` (scikit-learn
+  trees, XGBoost and LightGBM) as ``t +- 1e-12``, ``nextafter(t, +-inf)``, ``t`` and, for
+  trees that compare float32 X (scikit-learn forests, XGBoost), the float32 values on
+  either side of ``t``; NaN on every split feature; encoder categories
   (including infrequent ones), ``KBinsDiscretizer`` edges, ``SplineTransformer`` knots
   and out-of-range values, ``Binarizer`` thresholds, ``MinMaxScaler`` data range and
   near-zero values for ``PowerTransformer``. Thresholds are mapped back to raw input
@@ -30,6 +31,7 @@ those are outside the model's domain, not parity failures.
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import warnings
 from collections import Counter
@@ -71,6 +73,9 @@ _FLOAT32_TREES = frozenset(
     }
 )
 _HIST_TREES = frozenset({"HistGradientBoostingRegressor", "HistGradientBoostingClassifier"})
+_XGB = frozenset({"XGBRegressor", "XGBClassifier"})
+"""XGBoost compares float32 X with float32 thresholds."""
+_LGBM = frozenset({"LGBMRegressor", "LGBMClassifier"})
 
 
 @dataclass(frozen=True)
@@ -149,7 +154,10 @@ def _columns(sample: Any, schema: InputSchema) -> list[_Column]:
         present = [v for v in raw if not is_null(v)]
         dname = str(dtype)
         null: Any = math.nan
-        if col.dtype is DType.STRING:
+        if col.temporal is not None:
+            kind, nullable = "t", col.nullable
+            null = None
+        elif col.dtype is DType.STRING:
             kind = "s"
             nullable = col.nullable and not (isinstance(dtype, np.dtype) and dtype.kind == "U")
             nulls = [v for v in raw if is_null(v)]
@@ -165,6 +173,8 @@ def _columns(sample: Any, schema: InputSchema) -> list[_Column]:
             kind, nullable, null = "b", True, None
         else:
             kind, nullable = "f", True
+            if is_polars(sample):  # a missing Polars float is null (NaN is a value there)
+                null = None
         lo, hi = _int_bounds(dtype) if kind == "i" else (0, 0)
         values = np.empty(len(present), dtype=object)
         values[:] = present
@@ -186,7 +196,9 @@ def _column_probes(j: int, col: _Column) -> list[Probe]:
     ``LEAD``)."""
     vals: list[tuple[Any, str]] = []
     if col.nullable:
-        vals.append((col.null, "null" if col.kind != "f" else "nan"))
+        vals.append((col.null, "nan" if col.kind == "f" and col.null is not None else "null"))
+    if col.kind == "t":
+        vals += _temporal_probes(col.values)
     if col.kind == "f":
         lo, hi, med, q1, q3 = _float_stats(col.values)
         span = max(hi - lo, 1.0)
@@ -208,7 +220,7 @@ def _column_probes(j: int, col: _Column) -> list[Probe]:
         vals = [(v, k) for v, k in vals if v is None or col.lo <= v <= col.hi]
     elif col.kind == "b":
         vals += [(True, "true"), (False, "false")]
-    else:
+    elif col.kind == "s":
         counts = Counter(str(v) for v in col.values)
         seen = [v for v, _ in counts.most_common(4)]
         vals += [(UNSEEN, "unseen"), ("", "empty")]
@@ -221,6 +233,34 @@ def _column_probes(j: int, col: _Column) -> list[Probe]:
     lead, rest = probes[:LEAD], probes[LEAD:]
     k = j % len(lead) if lead else 0
     return lead[k:] + lead[:k] + rest
+
+
+def _temporal_probes(values: np.ndarray[Any, Any]) -> list[tuple[Any, str]]:
+    """Calendar edge cases (pre-1970, leap days, midnight) in the column's own type."""
+    present = [v for v in values if hasattr(v, "year")]
+    if not present:
+        return []
+    is_date = not hasattr(present[0], "hour")
+    tz = getattr(present[0], "tzinfo", None)
+
+    def make(year: int, month: int, day: int, hour: int = 0, minute: int = 0, sec: int = 0) -> Any:
+        if is_date:
+            return _dt.date(year, month, day)
+        return _dt.datetime(year, month, day, hour, minute, sec, tzinfo=tz)  # the column's tz
+
+    ordered = sorted(present)
+    probes = [
+        (make(1970, 1, 1), "epoch"),
+        (make(1969, 12, 31, 23, 59, 59), "pre_epoch"),
+        (make(2000, 2, 29, 12, 30, 15), "leap_day"),
+        (make(2024, 2, 29, 23, 59, 59), "leap_day"),
+        (make(2100, 3, 1), "century_non_leap"),
+        (make(1900, 3, 1, 0, 0, 1), "pre_epoch"),
+        (make(2023, 12, 31, 23, 59, 59), "year_end"),
+        (ordered[0], "min"),
+        (ordered[-1], "max"),
+    ]
+    return probes
 
 
 def _dedupe(probes: list[Probe]) -> list[Probe]:
@@ -352,7 +392,7 @@ def _walk(est: Any, in_map: FeatureMap, h: _Harvest) -> FeatureMap:
     walker = _WALKERS.get(name)
     if walker is not None:
         return walker(est, in_map, h)
-    if name in _FLOAT32_TREES or name in _HIST_TREES:
+    if name in _FLOAT32_TREES | _HIST_TREES | _XGB | _LGBM:
         _trees(est, in_map, h)
         return None
     return _unknown(est)
@@ -542,7 +582,11 @@ def tree_splits(est: Any) -> list[tuple[float, int, float]]:
     """``(traffic share, feature, threshold)`` of every numeric split, busiest first."""
     name = type(est).__name__
     out: list[tuple[float, int, float]] = []
-    if name in _HIST_TREES:
+    if name in _XGB:
+        out = _xgb_splits(est)
+    elif name in _LGBM:
+        out = _lgbm_splits(est)
+    elif name in _HIST_TREES:
         for iteration in est._predictors:
             for predictor in iteration:
                 nodes = predictor.nodes
@@ -577,6 +621,42 @@ def tree_splits(est: Any) -> list[tuple[float, int, float]]:
     return out
 
 
+def _xgb_splits(est: Any) -> list[tuple[float, int, float]]:
+    from skiln.frontends.trees import xgb_model
+
+    out = []
+    for tree in xgb_model(est)["trees"]:
+        left = np.asarray(tree["left_children"])
+        hess = np.asarray(tree["sum_hessian"], dtype=np.float64)
+        total = max(float(hess[0]), 1e-300)
+        thresholds = np.asarray(tree["split_conditions"], dtype=np.float32).astype(np.float64)
+        for i in np.flatnonzero(left != -1):
+            out.append((hess[i] / total, int(tree["split_indices"][i]), float(thresholds[i])))
+    return out
+
+
+def _lgbm_splits(est: Any) -> list[tuple[float, int, float]]:
+    from skiln.frontends.trees import LGBM_ZERO
+
+    out: list[tuple[float, int, float]] = []
+    for info in est.booster_.dump_model()["tree_info"]:
+        root = info["tree_structure"]
+        total = max(float(root.get("internal_count", 1)), 1.0)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if "leaf_value" in node:
+                continue
+            if node.get("decision_type") == "<=":
+                share = float(node.get("internal_count", 0)) / total
+                feature = int(node["split_feature"])
+                out.append((share, feature, float(node["threshold"])))
+                if node.get("missing_type") == "Zero":  # |x| <= 1e-35 counts as missing
+                    out += [(share, feature, LGBM_ZERO), (share, feature, -LGBM_ZERO)]
+            stack += [node["left_child"], node["right_child"]]
+    return out
+
+
 def threshold_values(t: float, float32_input: bool) -> list[float]:
     """Feature values around one split threshold ``t``."""
     vals = [t, float(np.nextafter(t, -np.inf)), float(np.nextafter(t, np.inf))]
@@ -585,7 +665,7 @@ def threshold_values(t: float, float32_input: bool) -> list[float]:
             t32 = np.float32(t)
         below = t32 if float(t32) <= t else np.nextafter(t32, np.float32(-np.inf))
         above = np.nextafter(below, np.float32(np.inf))
-        vals += [float(below), float(above)]
+        vals += [float(np.nextafter(below, np.float32(-np.inf))), float(below), float(above)]
     return [*vals, t - EPS, t + EPS]
 
 
@@ -593,7 +673,7 @@ def _trees(est: Any, in_map: FeatureMap, h: _Harvest) -> None:
     if in_map is None:
         return
     splits = tree_splits(est)
-    float32_input = type(est).__name__ in _FLOAT32_TREES
+    float32_input = type(est).__name__ in _FLOAT32_TREES | _XGB
     probes: list[Probe] = []
     for feature in dict.fromkeys(f for _, f, _ in splits):  # NaN on each split feature
         if feature < len(in_map):

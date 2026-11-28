@@ -9,8 +9,11 @@ Lowerings worth knowing about:
   ``x``, so they lower to the classic correction ``log(u) * x / (u - 1)`` with ``u = 1 + x``
   (and ``(u - 1) * x / log(u)`` with ``u = exp(x)``), guarded for ``u == 1`` and infinities.
 - ONNX Runtime's CPU provider has no float64 kernel for ``Erf``, ``Tan``, ``Asin``,
-  ``Acos`` or ``Atan``. ``Tan`` lowers to ``Sin / Cos``; the others run in float32 between
-  two casts and raise a WARNING (``SKL006``) because they lose float64 precision.
+  ``Acos`` or ``Atan``. ``Tan`` lowers to ``Sin / Cos``; ``Asin``/``Acos``/``Atan`` (and
+  ``Atan2``) lower to a float64 Remez polynomial kernel (``polyfills.py``); ``Erf`` runs
+  in float32 between two casts and raises a WARNING (``SKL006``).
+- Calendar fields, guarded string parsing, ``strptime`` and static table lookups lower
+  to standard ops in ``polyfills.py``.
 - ``BRANCH_NEQ`` ignores ``nodes_missing_value_tracks_true`` in ONNX Runtime (NaN always
   goes to the true branch). A NEQ node whose NaN must go false is rewritten as ``EQ`` with
   its branches swapped (ADR 0001).
@@ -52,7 +55,8 @@ ONNX_OPS: dict[str, str] = {
             "LessOrEqual", "Greater", "GreaterOrEqual", "IsNaN", "IsInf", "Not", "And", "Or",
             "Where", "Cast", "Concat", "Slice", "Gather", "Reshape", "Unsqueeze", "Squeeze",
             "ConstantOfShape", "ReduceSum", "ReduceMean", "ReduceMax", "ArgMax", "MatMul",
-            "Gemm", "Identity",
+            "Gemm", "Identity", "Max", "Min", "Shape", "Expand", "GatherElements",
+            "RegexFullMatch", "StringSplit", "StringConcat", "TopK",
         )
     },
     "LabelEncoder": ML_DOMAIN,
@@ -61,14 +65,16 @@ ONNX_OPS: dict[str, str] = {
 """Legal (post-lowering) ops and their domains: the ``onnx-strict`` capability set."""
 
 TARGET_OPS: dict[TargetTier, frozenset[str]] = {
-    # shortcut: every tier accepts the strict set; onnx-boundary ingress ops and split-auto
-    # partitioning arrive with the polars frontend (Milestone 3).
+    # shortcut: every tier emits the same standard op set. The tiers differ in what the
+    # frontends accept (unbounded string mutations need "onnx-boundary"); split-auto
+    # partitioning into ONNX and pre-processing stages is not implemented yet.
     "onnx-strict": frozenset(ONNX_OPS),
     "onnx-boundary": frozenset(ONNX_OPS),
     "split-auto": frozenset(ONNX_OPS),
 }
-NO_FLOAT64_KERNEL = frozenset({"Erf", "Asin", "Acos", "Atan"})
-"""Ops ONNX Runtime (CPU, 1.32) implements for float32 only (``Tan`` is lowered exactly)."""
+NO_FLOAT64_KERNEL = frozenset({"Erf"})
+"""Ops ONNX Runtime (CPU, 1.32) implements for float32 only that skiln runs in float32
+(``Tan``, ``Asin``, ``Acos`` and ``Atan`` are lowered exactly)."""
 
 ONNX_DTYPE: dict[DType, int] = {
     DType.FLOAT64: 11,
@@ -132,6 +138,17 @@ class _Lowering:
         self.out.add_node(node)
         return out
 
+    def emit_multi(
+        self, op: str, inputs: Sequence[Value], attrs: dict[str, Any], outs: Sequence[Value]
+    ) -> None:
+        """Append one legal node with several (pre-made) outputs."""
+        assert self.node is not None
+        node = IRNode(op, tuple(inputs), tuple(outs), attrs, self.node.provenance, ONNX_OPS[op])
+        self.out.add_node(node)
+
+    def cast(self, x: Value, dtype: DType) -> Value:
+        return self.emit("Cast", [x], {"to": ONNX_DTYPE[dtype]}, dtype=dtype)
+
     def const(self, array: Any, dtype: DType) -> Value:
         return self.out.const(np.asarray(array, dtype=NP_DTYPES[dtype]))
 
@@ -147,9 +164,12 @@ class _Lowering:
     # ---------------------------------------------------------------- driver
 
     def run(self) -> None:
+        from skiln.backend.polyfills import RULES as polyfill_rules
+
+        rules = {**_RULES, **polyfill_rules}
         for node in self.src.nodes:
             self.node = node
-            rule = _RULES.get(node.op, _native)
+            rule = rules.get(node.op, _native)
             try:
                 rule(self, node)
             except _Unsupported as exc:
@@ -186,6 +206,8 @@ def src_value_dtype(array: np.ndarray[Any, Any]) -> DType:
 _NATIVE_ATTRS: dict[str, tuple[str, ...]] = {
     "Concat": ("axis",),
     "Mod": ("fmod",),
+    "Max": (),
+    "Min": (),
     "Gather": ("axis",),
     "Softmax": ("axis",),
     "ArgMax": ("axis", "keepdims"),
@@ -217,6 +239,18 @@ def _float32_only(lw: _Lowering, node: IRNode) -> None:
     narrow = lw.emit("Cast", [x], {"to": ONNX_DTYPE[DType.FLOAT32]}, dtype=DType.FLOAT32)
     y = lw.emit(node.op, [narrow])
     lw.emit("Cast", [y], {"to": ONNX_DTYPE[x.dtype]}, out=out)
+
+
+def _where(lw: _Lowering, node: IRNode) -> None:
+    """ONNX Runtime has no bool ``Where`` kernel: ``(c and a) or (not c and b)``."""
+    cond, a, b = node.inputs
+    if a.dtype is not DType.BOOL:
+        lw.emit("Where", [cond, a, b], out=node.outputs[0])
+        return
+    shape = node.outputs[0].shape
+    picked = lw.emit("And", [cond, a], shape=shape)
+    other = lw.emit("And", [lw.emit("Not", [cond]), b], shape=shape)
+    lw.emit("Or", [picked, other], out=node.outputs[0])
 
 
 def _tan(lw: _Lowering, node: IRNode) -> None:
@@ -373,6 +407,7 @@ def _rewrite_neq(spec: TreeEnsembleSpec) -> TreeEnsembleSpec:
 
 _RULES: dict[str, Callable[[_Lowering, IRNode], None]] = {
     "Cast": _cast,
+    "Where": _where,
     "Log1p": _log1p,
     "Expm1": _expm1,
     "Tan": _tan,

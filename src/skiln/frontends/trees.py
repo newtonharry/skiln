@@ -20,16 +20,35 @@ Exactness rules (each one is pinned by a test):
   ``HistGradientBoostingClassifier``, ``argmax(raw)`` for multiclass boosting.
 - float32 precision rounds each threshold down to the largest float32 ``<=`` it, which
   keeps ``x32 <= t`` exact for every float32 ``x``.
+
+XGBoost and LightGBM are read directly from the fitted booster (never through Treelite):
+
+- **XGBoost** (``save_raw("json")``, 2.x/3.x): ``x < t`` (``BRANCH_LT``) on float32 X
+  against float32 thresholds, NaN follows ``default_left``, leaf values are float32.
+  ``base_score`` (a vector in 3.x) is in output space and becomes a margin through the
+  objective's link (logit, log or identity; multi-class margins are stored as is). Early
+  stopping keeps the trees up to ``best_iteration``. Multi-quantile ``reg:quantileerror``
+  predictions are sorted per row, as XGBoost sorts them (no quantile crossing). Native
+  categorical splits, ``dart`` / ``gblinear`` boosters, multi-output trees and a non-NaN
+  ``missing`` are rejected.
+- **LightGBM** (``dump_model()``): ``x <= t`` (``BRANCH_LEQ``) on float64 X with float64
+  thresholds. ``missing_type`` is honoured per feature: ``NaN`` follows
+  ``default_left``; ``None`` sends NaN where 0 goes; ``Zero`` sends NaN and
+  ``|x| <= 1e-35`` to ``default_left`` (those values become NaN before the ensemble).
+  ``boost_from_average`` is already folded into the first tree; binary ``sigmoid:k``
+  scales the raw score. Categorical splits and linear trees are rejected.
 """
 
 from __future__ import annotations
 
+import json
+import math
 from typing import Any
 
 import numpy as np
 
 from skiln.frontends.frame import Context, Frame, Head, Regression, Unsupported, label_head
-from skiln.ir.graph import LEQ, TreeEnsembleSpec, Value
+from skiln.ir.graph import LEQ, LT, TreeEnsembleSpec, Value
 from skiln.ir.types import DType
 
 TREE_MODELS = frozenset(
@@ -49,13 +68,18 @@ TREE_MODELS = frozenset(
     }
 )
 _FLOAT32_INPUT = TREE_MODELS - {"HistGradientBoostingRegressor", "HistGradientBoostingClassifier"}
+XGB_MODELS = frozenset({"XGBRegressor", "XGBClassifier"})
+LGBM_MODELS = frozenset({"LGBMRegressor", "LGBMClassifier"})
+LGBM_ZERO = float(np.float32(1e-35))
+"""LightGBM's ``kZeroThreshold`` (a float literal widened to double)."""
 
 
 class _Forest:
     """Accumulates trees in ``TreeEnsembleSpec`` layout."""
 
-    def __init__(self, n_targets: int, dtype: DType) -> None:
+    def __init__(self, n_targets: int, dtype: DType, mode: int = LEQ) -> None:
         self.n_targets = n_targets
+        self.mode = mode
         self.np_dtype = np.float32 if dtype is DType.FLOAT32 else np.float64
         self.n_nodes = 0
         self.n_leaves = 0
@@ -101,7 +125,7 @@ class _Forest:
         self.roots.append(int(node_id[0]))
         self._push(
             featureids=feature[interior].astype(np.int64),
-            splits=_splits(threshold[interior], self.np_dtype),
+            splits=_splits(threshold[interior], self.np_dtype, self.mode),
             truenodeids=np.where(is_leaf[lc], leaf_id[lc], node_id[lc]),
             trueleafs=is_leaf[lc].astype(np.int64),
             falsenodeids=np.where(is_leaf[rc], leaf_id[rc], node_id[rc]),
@@ -120,7 +144,7 @@ class _Forest:
             n_targets=self.n_targets,
             tree_roots=np.asarray(self.roots, dtype=np.int64),
             nodes_featureids=cat["featureids"].astype(np.int64),
-            nodes_modes=np.full(n, LEQ, dtype=np.uint8),
+            nodes_modes=np.full(n, self.mode, dtype=np.uint8),
             nodes_splits=cat["splits"].astype(self.np_dtype),
             nodes_truenodeids=cat["truenodeids"].astype(np.int64),
             nodes_trueleafs=cat["trueleafs"].astype(np.int64),
@@ -132,12 +156,16 @@ class _Forest:
         )
 
 
-def _splits(threshold: np.ndarray[Any, Any], np_dtype: Any) -> np.ndarray[Any, Any]:
+def _splits(
+    threshold: np.ndarray[Any, Any], np_dtype: Any, mode: int = LEQ
+) -> np.ndarray[Any, Any]:
     t = np.asarray(threshold, dtype=np.float64)
     if np_dtype is np.float64:
         return t
     with np.errstate(over="ignore"):
         t32 = t.astype(np.float32)
+    if mode == LT:  # smallest float32 >= t, so that x32 < t32 exactly when x32 < t
+        return np.where(t32.astype(np.float64) < t, np.nextafter(t32, np.float32(np.inf)), t32)
     # largest float32 <= t, so that x32 <= t32 exactly when x32 <= t
     return np.where(t32.astype(np.float64) > t, np.nextafter(t32, np.float32(-np.inf)), t32)
 
@@ -308,3 +336,269 @@ def _hist_gradient_boosting(est: Any, x: Value, ctx: Context) -> Head:
         return _binary_head(ctx, raw, g.op("Squeeze", index, axes=[1]), est.classes_)
     index = g.op("ArgMax", raw, axis=1, keepdims=0)
     return label_head(ctx, index, g.op("Softmax", raw, axis=1), est.classes_)
+
+
+# ============================================================================ XGBoost
+
+_XGB_LINKS = {
+    "reg:squarederror": "identity",
+    "reg:absoluteerror": "identity",
+    "reg:pseudohubererror": "identity",
+    "reg:quantileerror": "identity",
+    "reg:logistic": "logit",
+    "binary:logistic": "logit",
+    "reg:gamma": "log",
+    "reg:tweedie": "log",
+    "count:poisson": "log",
+    "multi:softprob": "identity",
+    "multi:softmax": "identity",
+}
+"""Objective -> how ``base_score`` (output space) becomes a margin."""
+
+
+def is_gbdt(est: Any) -> bool:
+    """An exact ``xgboost``/``lightgbm`` scikit-learn estimator class (not a subclass)."""
+    import importlib
+
+    name, module = type(est).__name__, type(est).__module__
+    root = module.split(".")[0]
+    if (root, name) not in {("xgboost", n) for n in XGB_MODELS} | {
+        ("lightgbm", n) for n in LGBM_MODELS
+    }:
+        return False
+    return getattr(importlib.import_module(root), name, None) is type(est)
+
+
+def compile_gbdt(est: Any, frame: Frame, ctx: Context) -> Head:
+    from sklearn.exceptions import NotFittedError
+    from sklearn.utils.validation import check_is_fitted
+
+    name = type(est).__name__
+    try:
+        check_is_fitted(est)
+    except NotFittedError as exc:
+        raise Unsupported(f"{name} is not fitted", "fit the pipeline before exporting") from exc
+    return _xgboost(est, frame, ctx) if name in XGB_MODELS else _lightgbm(est, frame, ctx)
+
+
+def xgb_model(est: Any) -> dict[str, Any]:
+    """The booster's JSON model, trimmed to the trees ``predict`` uses."""
+    bst = est.get_booster()
+    model = json.loads(bst.save_raw("json"))
+    learner = model["learner"]
+    booster = learner["gradient_booster"]
+    # XGBoost 3.x saves a dart booster as plain gbtree (its JSON and config lose the drop
+    # weights), so the estimator's own parameter decides.
+    kind = est.get_xgb_params().get("booster") or booster.get("name")
+    if kind != "gbtree" or booster.get("name") != "gbtree":
+        raise Unsupported(
+            f"XGBoost booster {kind!r} is not supported",
+            "use booster='gbtree' (dart scales trees at prediction time, gblinear has none)",
+        )
+    gbtree = booster["model"]
+    trees, info = gbtree["trees"], gbtree["tree_info"]
+    try:
+        best = est.best_iteration  # set by early stopping; predict stops there
+    except AttributeError:
+        best = None
+    if best is not None:
+        indptr = gbtree["iteration_indptr"]
+        stop = indptr[min(int(best) + 1, len(indptr) - 1)]
+        trees, info = trees[:stop], info[:stop]
+    return {"learner": learner, "trees": trees, "tree_info": info}
+
+
+def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
+    g = ctx.graph
+    missing = est.missing
+    if missing is not None and not (isinstance(missing, float) and math.isnan(missing)):
+        raise Unsupported(
+            f"XGBoost missing={missing!r} treats that value as missing",
+            "use the default missing=np.nan and encode missing values as NaN",
+        )
+    model = xgb_model(est)
+    learner = model["learner"]
+    objective = learner["objective"]["name"]
+    link = _XGB_LINKS.get(objective)
+    if link is None:
+        raise Unsupported(
+            f"XGBoost objective {objective!r} is not supported",
+            f"use one of {sorted(_XGB_LINKS)}",
+        )
+    params = learner["learner_model_param"]
+    n_class, n_target = int(params["num_class"]), int(params.get("num_target", "1"))
+    k = max(n_class, n_target, 1)
+    base = np.asarray(
+        [float(np.float32(v)) for v in params["base_score"].strip("[]").split(",")],
+        dtype=np.float64,
+    )
+    base = np.broadcast_to(base, (k,)) if len(base) == 1 else base
+    with np.errstate(divide="ignore"):
+        margin = {"identity": base, "logit": np.log(base / (1 - base)), "log": np.log(base)}[link]
+    forest = _Forest(k, ctx.ftype, mode=LT)
+    for tree, target in zip(model["trees"], model["tree_info"], strict=True):
+        if int(tree["tree_param"].get("size_leaf_vector", "1")) > 1:
+            raise Unsupported(
+                "XGBoost multi-output trees (multi_strategy='multi_output_tree') are not supported",
+                "use multi_strategy='one_output_per_tree'",
+            )
+        if any(int(t) != 0 for t in tree["split_type"]):
+            raise Unsupported(
+                "XGBoost native categorical splits are not supported",
+                "encode categories (OneHotEncoder/OrdinalEncoder) and fit with "
+                "enable_categorical=False",
+            )
+        left = np.asarray(tree["left_children"], dtype=np.int64)
+        values = np.asarray(tree["split_conditions"], dtype=np.float32).astype(np.float64)
+        forest.add(
+            left=left,
+            right=np.asarray(tree["right_children"], dtype=np.int64),
+            is_leaf=left == -1,
+            feature=np.asarray(tree["split_indices"], dtype=np.int64),
+            threshold=values,
+            missing_left=np.asarray(tree["default_left"], dtype=np.int64),
+            leaf_value=values,
+            target=int(target),
+        )
+    if not forest.roots:
+        raise Unsupported("XGBoost model has no trees")
+    x = ctx.matrix(frame)
+    if ctx.ftype is DType.FLOAT64:  # XGBoost compares float32 X with float32 thresholds
+        x = g.op("Cast", g.op("Cast", x, to=DType.FLOAT32.value), to=DType.FLOAT64.value)
+    raw = g.op("TreeEnsemble", x, spec=forest.spec())
+    raw = g.op("Add", raw, g.const(margin.astype(np.float64).astype(_np(ctx.ftype))))
+    if not hasattr(est, "classes_"):
+        if link == "logit":
+            raw = g.op("Sigmoid", raw)
+        elif link == "log":
+            raw = g.op("Exp", raw)
+        if objective == "reg:quantileerror" and k > 1:  # XGBoost sorts quantiles per row
+            raw = g.op("SortRows", raw)
+        return Regression(raw, squeeze=k == 1)
+    if objective == "binary:logistic":
+        p = g.op("Sigmoid", raw)
+        index = g.op("Cast", g.op("Greater", p, g.scalar(0.5, ctx.ftype)), to="int64")
+        proba = g.op("Concat", g.op("Sub", g.scalar(1.0, ctx.ftype), p), p, axis=1)
+        return label_head(ctx, g.op("Squeeze", index, axes=[1]), proba, est.classes_)
+    if not objective.startswith("multi:"):
+        raise Unsupported(f"XGBClassifier objective {objective!r} is not supported")
+    proba = g.op("Softmax", raw, axis=1)
+    return label_head(ctx, g.op("ArgMax", proba, axis=1, keepdims=0), proba, est.classes_)
+
+
+def _np(dtype: DType) -> Any:
+    return np.float32 if dtype is DType.FLOAT32 else np.float64
+
+
+# ============================================================================ LightGBM
+
+
+def lgbm_model(est: Any) -> dict[str, Any]:
+    return dict(est.booster_.dump_model())
+
+
+def _lgbm_nodes(node: dict[str, Any], out: list[dict[str, Any]]) -> int:
+    """Flatten a dumped tree depth-first; returns this node's index in ``out``."""
+    index = len(out)
+    out.append(node)
+    if "leaf_value" not in node:
+        node["_left"] = _lgbm_nodes(node["left_child"], out)
+        node["_right"] = _lgbm_nodes(node["right_child"], out)
+    return index
+
+
+def _lightgbm(est: Any, frame: Frame, ctx: Context) -> Head:
+    g = ctx.graph
+    model = lgbm_model(est)
+    objective, *args = str(model["objective"]).split()
+    options = dict(a.split(":", 1) for a in args if ":" in a)
+    identity = {"regression", "regression_l1", "huber", "fair", "quantile", "mape"}
+    exp_link = {"poisson", "gamma", "tweedie"}
+    if objective not in identity | exp_link | {"binary", "multiclass"}:
+        raise Unsupported(
+            f"LightGBM objective {objective!r} is not supported",
+            f"use one of {sorted(identity | exp_link | {'binary', 'multiclass'})}",
+        )
+    k = int(model["num_tree_per_iteration"])
+    forest = _Forest(k, ctx.ftype, mode=LEQ)
+    zero_features: set[int] = set()
+    types_by_feature: dict[int, set[str]] = {}
+    n_trees = 0
+    for i, info in enumerate(model["tree_info"]):
+        nodes: list[dict[str, Any]] = []
+        _lgbm_nodes(info["tree_structure"], nodes)
+        is_leaf = np.array(["leaf_value" in n for n in nodes])
+        if any("leaf_coeff" in n for n in nodes):
+            raise Unsupported(
+                "LightGBM linear trees are not supported", "fit with linear_tree=False"
+            )
+        feature = np.zeros(len(nodes), dtype=np.int64)
+        threshold = np.zeros(len(nodes), dtype=np.float64)
+        missing_left = np.zeros(len(nodes), dtype=np.int64)
+        left = np.full(len(nodes), -1, dtype=np.int64)
+        right = np.full(len(nodes), -1, dtype=np.int64)
+        values = np.zeros(len(nodes), dtype=np.float64)
+        for j, n in enumerate(nodes):
+            if is_leaf[j]:
+                values[j] = float(n["leaf_value"])
+                continue
+            if n["decision_type"] != "<=":
+                raise Unsupported(
+                    "LightGBM categorical splits are not supported",
+                    "encode categories (OneHotEncoder/OrdinalEncoder) and fit without "
+                    "categorical_feature",
+                )
+            f, t, kind = int(n["split_feature"]), float(n["threshold"]), n["missing_type"]
+            feature[j], threshold[j] = f, t
+            left[j], right[j] = n["_left"], n["_right"]
+            types_by_feature.setdefault(f, set()).add(kind)
+            if kind == "None":  # NaN is read as 0.0
+                missing_left[j] = int(t >= 0.0)
+            elif kind in ("NaN", "Zero"):
+                missing_left[j] = int(bool(n["default_left"]))
+                if kind == "Zero":
+                    zero_features.add(f)
+            else:
+                raise Unsupported(f"LightGBM missing_type {kind!r} is not supported")
+        forest.add(
+            left=left,
+            right=right,
+            is_leaf=is_leaf,
+            feature=feature,
+            threshold=threshold,
+            missing_left=missing_left,
+            leaf_value=values,
+            target=i % k,
+        )
+        n_trees += 1
+    mixed = sorted(f for f, kinds in types_by_feature.items() if "Zero" in kinds and len(kinds) > 1)
+    if mixed:
+        raise Unsupported(
+            f"LightGBM features {mixed} mix missing_type 'Zero' with other missing types",
+            "fit with zero_as_missing=False",
+        )
+    if not n_trees:
+        raise Unsupported("LightGBM model has no trees")
+    x = ctx.matrix(frame)
+    if zero_features:  # LightGBM's IsZero: |x| <= 1e-35 (and NaN) take default_left
+        width = int(x.shape[1]) if isinstance(x.shape[1], int) else 0
+        cols = np.zeros(width, dtype=bool)
+        cols[sorted(zero_features)] = True
+        near_zero = g.op("LessOrEqual", g.op("Abs", x), g.scalar(LGBM_ZERO, ctx.ftype))
+        x = g.op("Where", g.op("And", near_zero, g.const(cols)), g.scalar(math.nan, ctx.ftype), x)
+    raw = g.op("TreeEnsemble", x, spec=forest.spec())
+    if model.get("average_output"):
+        raw = g.op("Div", raw, g.scalar(float(n_trees // k), ctx.ftype))
+    if not hasattr(est, "classes_"):
+        if objective in exp_link:
+            raw = g.op("Exp", raw)
+        return Regression(raw, squeeze=True)
+    if objective == "binary":
+        sigma = float(options.get("sigmoid", 1.0))
+        p = g.op("Sigmoid", g.op("Mul", raw, g.scalar(sigma, ctx.ftype)))
+        proba = g.op("Concat", g.op("Sub", g.scalar(1.0, ctx.ftype), p), p, axis=1)
+        return label_head(ctx, g.op("ArgMax", proba, axis=1, keepdims=0), proba, est.classes_)
+    if objective != "multiclass":
+        raise Unsupported(f"LGBMClassifier objective {objective!r} is not supported")
+    proba = g.op("Softmax", raw, axis=1)
+    return label_head(ctx, g.op("ArgMax", proba, axis=1, keepdims=0), proba, est.classes_)

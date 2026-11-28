@@ -45,6 +45,7 @@ dev = [
     "jsonschema>=4.23",
     "mypy>=1.13",
     "pandas>=2.2",
+    "pyarrow>=26.0.1",
     "pytest>=8.3",
     "ruff>=0.8",
     "spox>=0.12",

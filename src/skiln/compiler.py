@@ -15,6 +15,7 @@ from skiln.frontends.frame import (
     AlreadyReported,
     Block,
     Classification,
+    ColMeta,
     Context,
     Frame,
     Regression,
@@ -23,8 +24,16 @@ from skiln.frontends.frame import (
 from skiln.frontends.sklearn_walker import compile_step
 from skiln.ir.diagnostics import Diagnostic, DiagnosticCode, PortabilityReport, Severity
 from skiln.ir.graph import IRGraph
-from skiln.ir.schema import infer_schema
-from skiln.ir.types import DType, InputSchema, OutputSchema, Precision, Provenance, TargetTier
+from skiln.ir.schema import infer_schema, is_polars
+from skiln.ir.types import (
+    DType,
+    InputSchema,
+    OutputSchema,
+    Precision,
+    Provenance,
+    TargetTier,
+    parse_temporal,
+)
 from skiln.runtime.manifest import BundleManifest, Task
 from skiln.runtime.model import (
     LABEL,
@@ -46,19 +55,22 @@ class Compiled:
     """Set only when ``report.ok``."""
 
 
-def _schema_inputs(graph: IRGraph, schema: InputSchema, ctx: Context) -> Frame:
+def _schema_inputs(graph: IRGraph, schema: InputSchema, ctx: Context, sample: Any) -> Frame:
     """Graph inputs for ``schema`` and the frame they form."""
     if schema.kind == "ndarray":
         dtype = schema.columns[0].dtype
         x = graph.input("X", dtype, (BATCH, len(schema.columns)))
         return ctx.block(x, schema.names, dtype in (DType.INT64, DType.BOOL, DType.STRING))
+    polars_dtypes = dict(sample.schema) if is_polars(sample) else {}
     blocks = []
     for col in schema.columns:
         value = graph.input(col.name, col.dtype, (BATCH,))
         with graph.scope(Provenance((), "input")):
             column = graph.op("Unsqueeze", value, axes=[1])
         discrete = col.dtype in (DType.INT64, DType.BOOL, DType.STRING)
-        blocks.append(Block(column, (col.name,), (discrete,)))
+        unit, tz = parse_temporal(col.temporal) if col.temporal else (None, None)
+        meta = ColMeta(polars_dtypes.get(col.name), unit, tz)
+        blocks.append(Block(column, (col.name,), (discrete,), (meta,)))
     return Frame(tuple(blocks))
 
 
@@ -89,8 +101,8 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
         return failed()
     ftype = DType.FLOAT32 if precision == "float32" else DType.FLOAT64
     graph = IRGraph()
-    ctx = Context(graph, ftype, diagnostics)
-    frame = _schema_inputs(graph, schema, ctx)
+    ctx = Context(graph, ftype, diagnostics, target=target, polars_input=is_polars(sample))
+    frame = _schema_inputs(graph, schema, ctx, sample)
     try:
         out = compile_step(pipeline, frame, ctx)
     except AlreadyReported:
@@ -99,6 +111,8 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
         diagnostics.append(exc.diagnostic())
         return failed()
 
+    if ctx.polars_steps:
+        diagnostics += _nan_warning(sample)
     task: Task = (
         "transform"
         if isinstance(out, Frame)
@@ -219,6 +233,27 @@ def _wire_outputs(
         g.output(PROBABILITIES, out.proba)
         schema = OutputSchema((LABEL,), out.label.dtype, (BATCH,))
         return schema, out.classes, out.hard_proba, ()
+
+
+def _nan_warning(sample: Any) -> list[Diagnostic]:
+    """Polars steps read NaN in a float input as null (serving cannot tell them apart)."""
+    if not is_polars(sample):
+        return []
+    floats = [n for n, d in sample.schema.items() if str(d) in ("Float64", "Float32")]
+    with_nan = [n for n in floats if sample[n].is_nan().any()]
+    if not with_nan:
+        return []
+    return [
+        Diagnostic(
+            DiagnosticCode.SCHEMA_ERROR,
+            Severity.WARNING,
+            f"float column(s) {with_nan} contain NaN; compiled Polars steps read NaN in an "
+            "input as null (the serving boundary cannot tell NaN from null), and parity is "
+            "checked that way",
+            Provenance((), "sample"),
+            "use null for missing values in Polars float columns (fill_nan(None))",
+        )
+    ]
 
 
 def _metadata(pipeline: Any, hard_proba: bool) -> dict[str, Any]:

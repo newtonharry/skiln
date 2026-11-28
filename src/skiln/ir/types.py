@@ -57,15 +57,42 @@ class TensorType:
         _check_shape(self.shape)
 
 
+TEMPORAL_UNITS: tuple[str, ...] = ("ns", "us", "ms")
+
+
+def parse_temporal(temporal: str) -> tuple[str, str | None]:
+    """``"datetime[us]"`` -> ``("us", None)``, ``"datetime[ns, UTC]"`` -> ``("ns", "UTC")``,
+    ``"date"`` -> ``("d", None)``; raises ``ValueError`` for anything else."""
+    if temporal == "date":
+        return "d", None
+    if temporal.startswith("datetime[") and temporal.endswith("]"):
+        unit, sep, tz = temporal[len("datetime[") : -1].partition(",")
+        tz = tz.strip()
+        if unit in TEMPORAL_UNITS and (tz or not sep):
+            return unit, tz or None
+    raise ValueError(f"temporal must be 'date' or 'datetime[<ns|us|ms>[, <tz>]]', got {temporal!r}")
+
+
 @dataclass(frozen=True)
 class ColumnSchema:
     name: str
     dtype: DType
     nullable: bool = True
+    temporal: str | None = None
+    """A datetime/date input (``"datetime[us]"``, ``"datetime[ns, UTC]"``, ``"date"``).
+
+    The graph input is then int64: the epoch in that unit (days for a date), with null as
+    ``INT64_MIN`` (NumPy's ``NaT``). The serving runtime converts datetime64 arrays,
+    Python ``datetime``/``date`` objects and pandas/polars datetime columns.
+    """
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("column name must be non-empty")
+        if self.temporal is not None:
+            parse_temporal(self.temporal)
+            if self.dtype is not DType.INT64:
+                raise ValueError("a temporal column must have dtype int64")
 
 
 @dataclass(frozen=True)

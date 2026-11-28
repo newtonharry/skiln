@@ -1,4 +1,7 @@
-"""Three-way tree oracle: scikit-learn vs skiln's ONNX graph vs Treelite (dev-only).
+"""Three-way tree oracle: source vs skiln's ONNX graph vs Treelite (dev-only).
+
+Sources are scikit-learn tree models, XGBoost (``treelite.frontend.from_xgboost``) and
+LightGBM (``treelite.frontend.from_lightgbm``) boosters, all loaded unmodified.
 
 Treelite is an independent implementation of tree inference. When scikit-learn and
 Treelite agree on a row and skiln does not, skiln is the odd one out.
@@ -24,8 +27,10 @@ import dataclasses
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import lightgbm as lgb
 import numpy as np
 import pytest
+import xgboost as xgb
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     ExtraTreesRegressor,
@@ -48,10 +53,15 @@ pytest.importorskip("treelite.sklearn")
 
 ATOL = RTOL = 1e-7
 FLOAT32_INPUT = {
-    "DecisionTreeRegressor", "DecisionTreeClassifier", "RandomForestRegressor",
-    "RandomForestClassifier", "ExtraTreesRegressor", "ExtraTreesClassifier",
-    "GradientBoostingRegressor", "GradientBoostingClassifier",
-}  # fmt: skip
+    "DecisionTreeRegressor",
+    "DecisionTreeClassifier",
+    "RandomForestRegressor",
+    "RandomForestClassifier",
+    "ExtraTreesRegressor",
+    "ExtraTreesClassifier",
+    "GradientBoostingRegressor",
+    "GradientBoostingClassifier",
+}
 
 
 def three_way_blame(
@@ -288,3 +298,100 @@ def test_seeded_wrong_missing_branch_is_caught_shrunk_and_blamed(
     cx = _caught_and_shrunk(est, sample)
     assert cx["row"]["x0"] == "nan"
     assert _blame_row(est, sample, _row(cx)) == "skiln_bug"
+
+
+# ----------------------------------------------------------------------------- XGBoost / LightGBM
+
+GBDT_CASES: dict[str, tuple[Callable[[], Any], str]] = {
+    "xgb_reg": (lambda: xgb.XGBRegressor(n_estimators=15, max_depth=4), "reg"),
+    "xgb_poisson": (lambda: xgb.XGBRegressor(objective="count:poisson", n_estimators=15), "count"),
+    "xgb_bin": (lambda: xgb.XGBClassifier(n_estimators=15, max_depth=4), "bin"),
+    "xgb_multi": (lambda: xgb.XGBClassifier(n_estimators=10, max_depth=4), "multi"),
+    "lgbm_reg": (lambda: lgb.LGBMRegressor(n_estimators=15, num_leaves=15, verbose=-1), "reg"),
+    "lgbm_zero_as_missing": (
+        lambda: lgb.LGBMRegressor(n_estimators=15, zero_as_missing=True, verbose=-1),
+        "reg",
+    ),
+    "lgbm_tweedie": (
+        lambda: lgb.LGBMRegressor(objective="tweedie", n_estimators=15, verbose=-1),
+        "count",
+    ),
+    "lgbm_bin": (lambda: lgb.LGBMClassifier(n_estimators=15, num_leaves=15, verbose=-1), "bin"),
+    "lgbm_multi": (lambda: lgb.LGBMClassifier(n_estimators=10, num_leaves=15, verbose=-1), "multi"),
+}
+KNOWN_TREELITE_GAPS = {
+    "lgbm_zero_as_missing": "Treelite 4.8 does not reproduce LightGBM's missing_type='Zero' "
+    "routing (|x| <= 1e-35 and NaN to default_left); LightGBM and skiln agree on every row",
+}
+GBDT_TOL = {"xgb": 1e-5, "lgbm": 1e-6}  # XGBoost sums float32 leaves; Treelite softmax is float32
+
+
+def _fit_gbdt(case: str) -> tuple[Any, np.ndarray]:
+    make, task = GBDT_CASES[case]
+    X, y = _data(True, "reg" if task == "count" else task, seed=1)
+    X[::6, 2] = 0.0  # LightGBM zero handling
+    if task == "count":
+        y = np.round(np.exp(y / 3))
+    return make().fit(X, y), X
+
+
+def _gbdt_probe(est: Any, X: np.ndarray) -> np.ndarray:
+    model = skiln.export(est, X[:100], verify="none")
+    fuzz = generate(est, X[:100], model.manifest.input_schema).rows
+    float32_input = type(est).__name__.startswith("XGB")
+    extra = []
+    for k, (_, feature, t) in enumerate(tree_splits(est)[:40]):
+        for v in threshold_values(t, float32_input):
+            row = X[k % 50].copy()
+            row[feature] = v
+            extra.append(row)
+    for j in range(X.shape[1]):
+        for v in (np.nan, 0.0, -0.0, 1e-36):
+            row = X[0].copy()
+            row[j] = v
+            extra.append(row)
+    rows = np.vstack([fuzz, np.array(extra)])
+    run = est.predict_proba if hasattr(est, "predict_proba") else est.predict
+    return rows[in_domain(run, rows)]
+
+
+def _treelite_gbdt(est: Any) -> Any:
+    try:
+        if type(est).__name__.startswith("XGB"):
+            return treelite.frontend.from_xgboost(est.get_booster())
+        return treelite.frontend.from_lightgbm(est.booster_)
+    except Exception as exc:  # Treelite's own error type for models it cannot read
+        pytest.skip(f"Treelite does not support {type(est).__name__} unmodified: {exc}")
+
+
+def _treelite_gbdt_predict(tl: Any, est: Any, X: np.ndarray) -> np.ndarray:
+    xgboost = type(est).__name__.startswith("XGB")
+    x = X.astype(np.float32) if xgboost else X.astype(np.float64)
+    out = np.asarray(treelite.gtil.predict(tl, x), dtype=np.float64).reshape(len(X), -1)
+    if hasattr(est, "classes_") and out.shape[1] == 1:
+        out = np.column_stack([1.0 - out[:, 0], out[:, 0]])
+    return out
+
+
+@pytest.mark.parametrize("case", list(GBDT_CASES))
+def test_gbdt_three_way(case: str) -> None:
+    est, X = _fit_gbdt(case)
+    tl = _treelite_gbdt(est)
+    model = skiln.export(est, X[:100])  # verify="adversarial" passes
+    rows = _gbdt_probe(est, X)
+    assert np.isnan(rows).any()
+    tol = GBDT_TOL[case.split("_")[0]]
+    source, ours = _source(est, rows), _skiln(model, rows)
+    theirs = _treelite_gbdt_predict(tl, est, rows)
+    blames = [
+        three_way_blame(s, o, t, tol, tol) for s, o, t in zip(source, ours, theirs, strict=True)
+    ]
+    counts = {b: blames.count(b) for b in set(blames)}
+    print(f"\n[3-way] {case}: {len(rows)} rows {counts}")
+    if case in KNOWN_TREELITE_GAPS:  # Treelite is the odd one out, never skiln
+        assert set(blames) <= {"all_agree", "treelite_bug"}, (KNOWN_TREELITE_GAPS[case], counts)
+        np.testing.assert_allclose(ours, source, rtol=tol, atol=tol)
+    else:
+        assert set(blames) == {"all_agree"}, counts
+    if hasattr(est, "classes_"):
+        assert (model.predict(rows) == est.predict(rows)).all()

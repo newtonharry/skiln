@@ -150,10 +150,41 @@ UNARY_FLOAT = frozenset(
     }
 )  # fmt: skip
 UNARY_NUMERIC = frozenset({"Neg", "Abs", "Sign"})
-BINARY_ARITH = frozenset({"Add", "Sub", "Mul", "Div", "Pow", "Mod"})
+BINARY_ARITH = frozenset({"Add", "Sub", "Mul", "Div", "Pow", "Mod", "Max", "Min"})
 COMPARE = frozenset({"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual"})
 LOGIC = frozenset({"And", "Or"})
 REDUCE = frozenset({"ReduceSum", "ReduceMean", "ReduceMax"})
+
+CALENDAR_FIELDS = frozenset(
+    {"year", "month", "day", "hour", "minute", "second", "weekday", "ordinal_day", "days"}
+)
+TIME_UNITS = {"ns": 86_400_000_000_000, "us": 86_400_000_000, "ms": 86_400_000, "s": 86_400, "d": 1}
+"""Units per day of each epoch unit (``"d"``: a ``Date``, days since 1970-01-01)."""
+NUMBER_PARSE_DTYPES = frozenset({DType.FLOAT64, DType.FLOAT32, DType.INT64})
+POLYFILL_OPS = frozenset(
+    {
+        "Atan2", "CalendarField", "DaysFromCivil", "RegexFullMatch", "StringSplitGet",
+        "StringConcat", "ParseNumber", "ParseDatetime", "TableLookup", "SortRows",
+    }
+)  # fmt: skip
+"""High-level ops with no single ONNX node; ``backend/polyfills.py`` lowers them:
+
+- ``Atan2(y, x)``: float64 IEEE ``atan2`` (all quadrants, signed zeros, infinities).
+- ``CalendarField(t, unit, field)``: an int64 UTC epoch in ``unit`` -> ``field`` (ISO
+  weekday 1 = Monday, ``days`` = floor days since 1970-01-01), proleptic Gregorian.
+- ``DaysFromCivil(y, m, d)``: int64 days since 1970-01-01 of a valid calendar date.
+- ``RegexFullMatch(s, pattern)``: RE2 full match (native ``ai.onnx`` 20).
+- ``StringSplitGet(s, delimiter, index)``: Python ``s.split(delimiter)[index]`` or
+  ``STRING_NULL`` when out of range.
+- ``StringConcat(a, b)``: native ``ai.onnx`` 20 concatenation.
+- ``ParseNumber(s, to)``: Polars ``cast(to, strict=False)`` of a string (value only; rows
+  that do not parse give NaN / 0, see ``polyfills.number_pattern`` for validity).
+- ``ParseDatetime(s, format, unit)``: Polars ``str.strptime`` of a fixed ISO format to an
+  int64 epoch in ``unit``; ``INT64_MIN`` where the string does not parse.
+- ``TableLookup(*keys, keys=...)``: the row of a static table whose key columns equal
+  the inputs, or ``len(table)`` when none does.
+- ``SortRows(x)``: each row of a 2-D float matrix sorted ascending (``TopK``).
+"""
 
 HIGH_LEVEL_OPS = frozenset(
     UNARY_FLOAT
@@ -167,6 +198,7 @@ HIGH_LEVEL_OPS = frozenset(
         "Gather", "Reshape", "Unsqueeze", "Squeeze", "ConstantOfShape", "ArgMax",
         "MatMul", "Gemm", "LabelEncoder", "TreeEnsemble", "Identity",
     }
+    | POLYFILL_OPS
 )  # fmt: skip
 """Every op a frontend may emit. ``Identity`` is only used to expose an input as an output."""
 
@@ -332,6 +364,8 @@ def infer(
         if _dtype_of(keys) is not x.dtype:
             raise IRError(f"LabelEncoder keys are {_dtype_of(keys)}, input is {x.dtype}")
         return _dtype_of(values), x.shape
+    if op in POLYFILL_OPS:
+        return _infer_polyfill(op, inputs, attrs)
     if op == "TreeEnsemble":
         spec: TreeEnsembleSpec = attrs["spec"]
         if x.rank != 2 or x.dtype is not spec.dtype:
@@ -339,6 +373,67 @@ def infer(
         spec.validate(x.shape[1])
         return x.dtype, (x.shape[0], spec.n_targets)
     raise IRError(f"unknown IR op {op!r}")
+
+
+def _infer_polyfill(
+    op: str, inputs: Sequence[Value], attrs: Mapping[str, Any]
+) -> tuple[DType, tuple[Dim, ...]]:
+    x = inputs[0]
+
+    def need(dtype: DType, *values: Value) -> None:
+        if any(v.dtype is not dtype for v in values):
+            raise IRError(f"{op} needs {dtype} inputs, got {[v.dtype.value for v in values]}")
+
+    shape = _broadcast(*(v.shape for v in inputs))
+    if op == "Atan2":
+        if _same_dtype(op, inputs) not in FLOATS:
+            raise IRError("Atan2 needs float inputs")
+        return x.dtype, shape
+    if op == "SortRows":
+        if x.dtype not in FLOATS or x.rank != 2 or not isinstance(x.shape[1], int):
+            raise IRError("SortRows needs a 2-D float input with a known width")
+        return x.dtype, x.shape
+    if op == "CalendarField":
+        need(DType.INT64, x)
+        if attrs["field"] not in CALENDAR_FIELDS or attrs["unit"] not in TIME_UNITS:
+            raise IRError(f"CalendarField: bad field/unit {attrs['field']!r}/{attrs['unit']!r}")
+        return DType.INT64, x.shape
+    if op == "DaysFromCivil":
+        need(DType.INT64, *inputs)
+        return DType.INT64, shape
+    if op == "StringConcat":
+        need(DType.STRING, *inputs)
+        return DType.STRING, shape
+    if op != "TableLookup":
+        need(DType.STRING, *inputs)
+    if op == "RegexFullMatch":
+        if not isinstance(attrs["pattern"], str):
+            raise IRError("RegexFullMatch pattern must be a str")
+        return DType.BOOL, x.shape
+    if op == "StringSplitGet":
+        if not isinstance(attrs["delimiter"], str) or not attrs["delimiter"]:
+            raise IRError("StringSplitGet needs a non-empty delimiter")
+        return DType.STRING, x.shape
+    if op == "ParseNumber":
+        to = DType(attrs["to"])
+        if to not in NUMBER_PARSE_DTYPES:
+            raise IRError(f"ParseNumber cannot produce {to}")
+        return to, x.shape
+    if op == "ParseDatetime":
+        if attrs["unit"] not in TIME_UNITS or attrs["unit"] == "s":
+            raise IRError(f"ParseDatetime: bad unit {attrs['unit']!r}")
+        return DType.INT64, x.shape
+    assert op == "TableLookup"
+    tables = attrs["keys"]
+    if len(tables) != len(inputs) or not tables:
+        raise IRError("TableLookup needs one key array per input")
+    n = len(tables[0])
+    for v, table in zip(inputs, tables, strict=True):
+        if v.dtype not in (DType.STRING, DType.INT64) or _dtype_of(table) is not v.dtype:
+            raise IRError(f"TableLookup keys must be string/int64 and match the input {v}")
+        if len(table) != n or n == 0:
+            raise IRError("TableLookup key arrays must be non-empty and equally long")
+    return DType.INT64, shape
 
 
 def _dtype_of(array: np.ndarray[Any, Any]) -> DType:

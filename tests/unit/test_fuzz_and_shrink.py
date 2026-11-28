@@ -327,7 +327,9 @@ def _strip_and_case_fold_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seeded bug: string category lookup ignores padding and case (scikit-learn does not)."""
     original = walker._encode_lookup
 
-    def lookup(ctx: Any, column: Any, dtype: DType, keys: Any, values: Any, default: Any) -> Any:
+    def lookup(
+        ctx: Any, column: Any, dtype: DType, keys: Any, values: Any, default: Any, meta: Any = None
+    ) -> Any:
         if dtype is DType.STRING:
             known = set(keys.tolist())
             extra = [
@@ -338,7 +340,7 @@ def _strip_and_case_fold_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
             ]
             keys = np.array([*keys.tolist(), *(v for v, _ in extra)], dtype=object)
             values = np.concatenate([values, np.array([v for _, v in extra], dtype=values.dtype)])
-        return original(ctx, column, dtype, keys, values, default)
+        return original(ctx, column, dtype, keys, values, default, meta)
 
     monkeypatch.setattr(walker, "_encode_lookup", lookup)
 
@@ -632,7 +634,19 @@ def test_empty_sample_is_a_schema_error(frame: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "tol", [math.nan, math.inf, -math.inf, -1e-9, True, "1e-5", None, np.float32(np.nan)]
+    "tol",
+    [
+        math.nan,
+        math.inf,
+        -math.inf,
+        -1e-9,
+        True,
+        "1e-5",
+        None,
+        np.float32(np.nan),
+        10**400,
+        -(10**400),
+    ],
 )
 @pytest.mark.parametrize("name", ["atol", "rtol"])
 def test_invalid_tolerances_are_rejected(name: str, tol: Any) -> None:

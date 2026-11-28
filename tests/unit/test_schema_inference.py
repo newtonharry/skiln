@@ -99,7 +99,7 @@ def test_polars_dtypes() -> None:
         ([[1.0, 2.0]], "unsupported sample type list"),
         (np.ones(3), "must be 2-D"),
         (np.array([["a", 1]], dtype=object), "mixes value types"),
-        (pd.DataFrame({"t": pd.to_datetime(["2026-01-01"])}), "unsupported pandas dtype"),
+        (pd.DataFrame({"t": pd.to_timedelta(["1 day"])}), "unsupported pandas dtype"),
         (
             pl.DataFrame({"d": [pl.date(2026, 1, 1)]}).with_columns(pl.col("d")),
             "unsupported polars",

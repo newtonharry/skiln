@@ -36,6 +36,8 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = "1.0"
+TEMPORAL_KEY = "temporal_columns"
+"""``metadata`` key mapping datetime input columns to ``ColumnSchema.temporal``."""
 DEFAULT_OPSETS: dict[str, int] = {"ai.onnx": 21, "ai.onnx.ml": 5}
 Task = Literal["regression", "classification", "transform"]
 TASKS: tuple[Task, ...] = ("regression", "classification", "transform")
@@ -105,6 +107,10 @@ class BundleManifest:
     # ------------------------------------------------------------------ serialization
 
     def to_dict(self) -> dict[str, Any]:
+        metadata = {k: v for k, v in self.metadata.items() if k != TEMPORAL_KEY}
+        temporal = {c.name: c.temporal for c in self.input_schema.columns if c.temporal}
+        if temporal:  # schema 1.0 columns have no temporal field; metadata carries it
+            metadata[TEMPORAL_KEY] = temporal
         return {
             "schema_version": self.schema_version,
             "skiln_version": self.skiln_version,
@@ -129,7 +135,7 @@ class BundleManifest:
                 for key, a in self.artifacts.items()
             },
             "classes": None if self.classes is None else list(self.classes),
-            "metadata": self.metadata,
+            "metadata": metadata,
         }
 
     def to_json(self) -> str:
@@ -173,6 +179,22 @@ class BundleManifest:
                     nullable=_bool(f"input_schema.columns[{i}].nullable", col["nullable"]),
                 )
             )
+        metadata = dict(_obj("metadata", d["metadata"], strict=False))
+        temporal = _obj(f"metadata.{TEMPORAL_KEY}", metadata.get(TEMPORAL_KEY, {}), strict=False)
+        unknown = sorted(set(temporal) - {c.name for c in columns})
+        if unknown:
+            raise ManifestError(f"metadata.{TEMPORAL_KEY} names unknown input columns {unknown}")
+        columns = [
+            ColumnSchema(
+                c.name,
+                c.dtype,
+                c.nullable,
+                _str(f"metadata.{TEMPORAL_KEY}.{c.name}", temporal[c.name])
+                if c.name in temporal
+                else None,
+            )
+            for c in columns
+        ]
         out = _obj("output_schema", d["output_schema"], ("names", "dtype", "shape"))
         artifacts = {}
         for key, raw in _obj("artifacts", d["artifacts"], ("model",), strict=False).items():
@@ -206,7 +228,7 @@ class BundleManifest:
             ),
             artifacts=artifacts,
             classes=classes,
-            metadata=dict(_obj("metadata", d["metadata"], strict=False)),
+            metadata=metadata,
         )
 
 
@@ -397,7 +419,18 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                 ),
             ]
         },
-        "metadata": {"type": "object"},
+        "metadata": {
+            "type": "object",
+            "properties": {
+                TEMPORAL_KEY: {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string",
+                        "pattern": "^(date|datetime\\[(ns|us|ms)(, [^\\]]+)?\\])$",
+                    },
+                }
+            },
+        },
     },
     "if": {"properties": {"task": {"const": "classification"}}},
     "then": {"properties": {"classes": {"type": "array"}}},

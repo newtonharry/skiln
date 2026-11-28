@@ -16,6 +16,9 @@ int with nulls (pandas ``Int64``+NA,      float, nullable (scikit-learn reads NA
 polars ints with nulls)
 bool (no nulls)                           bool, not nullable
 str / object of str / string / category   string, nullable (nulls become ``STRING_NULL``)
+datetime (pandas ``datetime64[unit]``,    int64 epoch in that unit, nullable, ``temporal``
+polars ``Datetime``), polars ``Date``     ``"datetime[unit(, tz)]"`` / ``"date"`` (days);
+                                          nulls are ``INT64_MIN`` (NumPy's ``NaT``)
 ========================================  ==========================================
 """
 
@@ -77,6 +80,10 @@ def infer_schema(
                 diagnostics.append(
                     _error(f"column name {name!r} is not a non-empty string", "rename it")
                 )
+                continue
+            temporal = _temporal(sample[name])
+            if temporal is not None:
+                columns.append(ColumnSchema(name, DType.INT64, True, temporal))
                 continue
             dtype, nullable, problem = reader(sample[name], float_dtype)
             if problem:
@@ -190,9 +197,36 @@ def _int64_problem(values: Any) -> str | None:
 
 
 def is_null(v: object) -> bool:
-    if v is None or type(v).__name__ == "NAType":
+    if v is None or type(v).__name__ in ("NAType", "NaTType"):
         return True
+    if isinstance(v, np.datetime64 | np.timedelta64):
+        return bool(np.isnat(v))
     return isinstance(v, float | np.floating) and math.isnan(v)
+
+
+def _temporal(series: Any) -> str | None:
+    """``ColumnSchema.temporal`` for a pandas/polars datetime or date column, else None."""
+    dtype = series.dtype
+    if _module(series) == "polars":
+        name = type(dtype).__name__ if not isinstance(dtype, type) else dtype.__name__
+        if name == "Date":
+            return "date"
+        if name == "Datetime":
+            unit = getattr(dtype, "time_unit", None) or "us"
+            tz = getattr(dtype, "time_zone", None)
+            return f"datetime[{unit}, {tz}]" if tz else f"datetime[{unit}]"
+        return None
+    kind = getattr(dtype, "kind", None)
+    unit = None
+    if kind == "M" and isinstance(dtype, np.dtype):
+        unit = np.datetime_data(dtype)[0]
+        tz = None
+    elif type(dtype).__name__ == "DatetimeTZDtype":
+        unit, tz = str(dtype.unit), str(dtype.tz)
+    else:
+        return None
+    unit = unit if unit in ("ns", "us", "ms") else "us"
+    return f"datetime[{unit}, {tz}]" if tz else f"datetime[{unit}]"
 
 
 def _object_column(values: Any, float_dtype: DType) -> Column:

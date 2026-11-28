@@ -202,16 +202,17 @@ def test_log1p_expm1_lowerings_are_accurate_everywhere(op: str, ref: object) -> 
     np.testing.assert_allclose(got, expected, rtol=1e-15, atol=0)
 
 
-def test_float64_kernel_gaps_are_lowered_with_a_precision_warning() -> None:
+def test_float64_kernel_gaps_are_lowered() -> None:
+    """Tan, Asin and Atan lower exactly in float64; only Erf falls back to float32 (SKL006)."""
     x = np.array([-0.9, 0.0, 0.3, np.nan])
     for op, ref in (("Asin", np.arcsin), ("Atan", np.arctan), ("Erf", None), ("Tan", np.tan)):
         graph = _unary_graph(op)
         _, diagnostics = legalize(graph, "onnx-strict")
         codes = [d.code for d in diagnostics]
-        assert codes == ([] if op == "Tan" else [DiagnosticCode.PRECISION_FAILURE])
+        assert codes == ([DiagnosticCode.PRECISION_FAILURE] if op == "Erf" else [])
         got = _run(_unary_graph(op), {"x": x})["y"]
         if ref is not None:
-            np.testing.assert_allclose(got, ref(x), rtol=1e-6)
+            np.testing.assert_allclose(got, ref(x), rtol=1e-15)
 
 
 def test_neq_with_nan_false_is_rewritten_to_swapped_eq() -> None:

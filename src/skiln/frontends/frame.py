@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import numpy as np
 
@@ -47,19 +48,59 @@ class AlreadyReported(Unsupported):
 
 
 @dataclass(frozen=True)
+class Fold:
+    """A Polars string normalisation that is never materialised.
+
+    ``str.strip_chars()`` / ``str.to_lowercase()`` / ``str.to_uppercase()`` have no ONNX
+    op. When their result only feeds a bounded vocabulary (an encoder's categories,
+    ``replace_strict``, ``is_in``, ``==``, a static join), each vocabulary entry ``v`` is
+    matched against the raw string with one ``RegexFullMatch`` (``polars_reader.fold_pattern``).
+    """
+
+    strip: bool = False
+    strip_chars: str | None = None
+    """Characters stripped from both ends (``None``: Unicode whitespace)."""
+    case: Literal["lower", "upper"] | None = None
+
+
+@dataclass(frozen=True)
+class ColMeta:
+    """What a block column is beyond its IR dtype (all optional)."""
+
+    polars_dtype: Any = None
+    """The Polars dtype the column has where a Polars step sees it."""
+    temporal: str | None = None
+    """``"ns"``/``"us"``/``"ms"`` (a Datetime) or ``"d"`` (a Date): an int64 epoch column
+    whose nulls are ``INT64_MIN``."""
+    tz: str | None = None
+    valid: Value | None = None
+    """``[N]`` bool validity from a Polars step (null and NaN are distinct there; the
+    block value holds NaN for null, as scikit-learn sees it)."""
+    fold: Fold | None = None
+    """The block value is the raw string; the column is its ``fold`` (see ``Fold``)."""
+
+
+@dataclass(frozen=True)
 class Block:
     value: Value
     names: tuple[str, ...]
     discrete: tuple[bool, ...]
+    meta: tuple[ColMeta | None, ...] = ()
+    """Per column (empty: no metadata for any column)."""
 
     def __post_init__(self) -> None:
         width = self.value.shape[1]
         if self.value.rank != 2 or width != len(self.names) or width != len(self.discrete):
             raise ValueError(f"block value {self.value} does not match {len(self.names)} names")
+        if self.meta and len(self.meta) != width:
+            raise ValueError("block meta must have one entry per column")
 
     @property
     def dtype(self) -> DType:
         return self.value.dtype
+
+    def meta_of(self, j: int) -> ColMeta | None:
+        return self.meta[j] if self.meta else None
 
 
 @dataclass(frozen=True)
@@ -82,6 +123,10 @@ class Frame:
     def dtypes(self) -> tuple[DType, ...]:
         return tuple(b.dtype for b in self.blocks for _ in b.names)
 
+    @property
+    def metas(self) -> tuple[ColMeta | None, ...]:
+        return tuple(b.meta_of(j) for b in self.blocks for j in range(len(b.names)))
+
     @staticmethod
     def concat(frames: Sequence[Frame]) -> Frame:
         return Frame(tuple(b for f in frames for b in f.blocks))
@@ -95,6 +140,12 @@ class Context:
     ftype: DType
     diagnostics: list[Diagnostic] = field(default_factory=list)
     path: tuple[str, ...] = ()
+    target: str = "onnx-strict"
+    polars_input: bool = False
+    """The data reaching the current step is a Polars DataFrame (scikit-learn passes it
+    through unchanged), so a custom step may be read as a Polars transformation."""
+    polars_steps: int = 0
+    """Polars transformations compiled so far."""
 
     def warn(
         self, message: str, code: DiagnosticCode = DiagnosticCode.UNSUPPORTED_ESTIMATOR
@@ -134,6 +185,7 @@ class Context:
                     value,
                     tuple(block.names[j] for j in cols),
                     tuple(block.discrete[j] for j in cols),
+                    tuple(block.meta[j] for j in cols) if block.meta else (),
                 )
             )
             start = stop
@@ -149,6 +201,7 @@ class Context:
         g = self.graph
         parts: list[Value] = []
         for block in frame.blocks:
+            check_plain(block)
             if block.dtype is DType.STRING and dtype is not DType.STRING:
                 raise Unsupported(
                     f"string column(s) {list(block.names)} reach a numeric step",
@@ -160,6 +213,32 @@ class Context:
         if not parts:
             raise Unsupported("step receives no columns")
         return parts[0] if len(parts) == 1 else g.op("Concat", *parts, axis=1)
+
+
+def check_plain(block: Block) -> None:
+    """Datetime columns and unmaterialised string folds cannot feed an ordinary step."""
+    metas = [block.meta_of(j) for j in range(len(block.names))]
+    temporal = [n for n, m in zip(block.names, metas, strict=True) if m and m.temporal]
+    if temporal:
+        raise Unsupported(
+            f"datetime column(s) {temporal} reach a step that needs numbers",
+            "extract numeric features first (Polars .dt.hour(), .dt.epoch(), ... or "
+            "skrub's DatetimeEncoder)",
+            DiagnosticCode.SCHEMA_ERROR,
+        )
+    folded = [n for n, m in zip(block.names, metas, strict=True) if m and m.fold]
+    if folded:
+        raise Unsupported(
+            f"string column(s) {folded} were normalised in Polars (str.strip_chars / "
+            "str.to_lowercase / str.to_uppercase) and reach a step that needs the normalised "
+            "string itself; ONNX has no op for that. Only bounded vocabularies can be "
+            "compiled: OneHotEncoder / OrdinalEncoder categories, replace_strict, is_in, ==, "
+            "or a static join on the column",
+            "encode the column right after normalising it, normalise it before calling the "
+            "model, or target='onnx-boundary' (string ingress at the graph boundary; "
+            "planned, not in this release)",
+            DiagnosticCode.INGRESS_REQUIRES_BOUNDARY,
+        )
 
 
 # ----------------------------------------------------------------------------- heads

@@ -94,9 +94,13 @@ def _check_args(target: str, precision: str, verify: str) -> None:
 def _tolerance(name: str, value: Any) -> float:
     """``value`` as a finite float >= 0 (the parity report must stay strict JSON)."""
     real = isinstance(value, numbers.Real) and not isinstance(value, bool)
-    if not real or not math.isfinite(value) or value < 0:
+    try:
+        number = float(value) if real else math.nan  # 10**400 overflows float()
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number < 0:
         raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
-    return float(value)
+    return number
 
 
 def load(

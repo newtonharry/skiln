@@ -16,6 +16,7 @@ import numpy as np
 
 from skiln.frontends.frame import (
     AlreadyReported,
+    ColMeta,
     Context,
     Frame,
     Head,
@@ -23,7 +24,9 @@ from skiln.frontends.frame import (
     Unsupported,
     label_head,
 )
-from skiln.frontends.trees import TREE_MODELS, compile_tree_model
+from skiln.frontends.polars_reader import compile_polars_step, fold_match, is_polars_candidate
+from skiln.frontends.skrub_walker import compile_skrub, is_skrub
+from skiln.frontends.trees import TREE_MODELS, compile_gbdt, compile_tree_model, is_gbdt
 from skiln.ir.diagnostics import DiagnosticCode
 from skiln.ir.graph import NP_DTYPES, Value
 from skiln.ir.types import STRING_NULL, DType, Provenance
@@ -50,6 +53,21 @@ def compile_step(est: Any, frame: Frame, ctx: Context, name: str | None = None) 
                 return _ESTIMATORS[cls](est, frame, ctx)
             if cls in TREE_MODELS and _is_sklearn(est):
                 return compile_tree_model(est, frame, ctx)
+            if is_gbdt(est):
+                return compile_gbdt(est, frame, ctx)
+            if is_skrub(est):
+                return compile_skrub(est, frame, ctx)
+            if is_polars_candidate(est) and not _is_sklearn(est):
+                if ctx.polars_input:
+                    return compile_polars_step(est, frame, ctx)
+                raise Unsupported(
+                    f"custom step {type(est).__module__}.{cls} receives "
+                    "pandas/NumPy data; skiln only compiles custom steps written with "
+                    "Polars expressions",
+                    "rewrite the step with Polars expressions (df.with_columns(...)) and "
+                    "pass a Polars DataFrame sample, replace it with supported scikit-learn "
+                    "steps, or use target='split-auto' to run it outside the graph",
+                )
             raise Unsupported(
                 f"{type(est).__module__}.{cls} is not supported",
                 "replace it with a supported scikit-learn step (see the skiln README)",
@@ -82,10 +100,16 @@ def _is_sklearn(est: Any) -> bool:
 
 
 def _check_fitted(est: Any) -> None:
-    """scikit-learn's own fittedness test; stateless steps (``requires_fit=False``) pass."""
+    """scikit-learn's own fittedness test; stateless steps (``requires_fit=False``) pass.
+
+    A ``Pipeline`` is not checked as a whole: its steps are checked as they compile (its
+    own test fails on a stateless custom last step, e.g. a Polars feature step).
+    """
     from sklearn.exceptions import NotFittedError
     from sklearn.utils.validation import check_is_fitted
 
+    if type(est).__name__ == "Pipeline":
+        return
     try:
         check_is_fitted(est)
     except NotFittedError as exc:
@@ -121,12 +145,28 @@ def _is_null(value: Any) -> bool:
 def _pipeline(est: Any, frame: Frame, ctx: Context) -> Frame | Head:
     steps = [(n, s) for n, s in est.steps if s is not None and not _is_passthrough(s)]
     out: Frame | Head = frame
-    for i, (name, step) in enumerate(steps):
-        assert isinstance(out, Frame)
-        out = compile_step(step, out, ctx, name)
-        if not isinstance(out, Frame) and i != len(steps) - 1:
-            raise Unsupported(f"step {name!r} predicts but is not the last pipeline step")
+    outer = ctx.polars_input
+    try:
+        for i, (name, step) in enumerate(steps):
+            assert isinstance(out, Frame)
+            polars_step = (
+                ctx.polars_input
+                and is_polars_candidate(step)
+                and (not _is_sklearn(step) or _func_name(getattr(step, "func", None)) is None)
+            )
+            out = compile_step(step, out, ctx, name)
+            ctx.polars_input = polars_step or _outputs_polars(step)
+            if not isinstance(out, Frame) and i != len(steps) - 1:
+                raise Unsupported(f"step {name!r} predicts but is not the last pipeline step")
+    finally:
+        ctx.polars_input = outer
     return out
+
+
+def _outputs_polars(est: Any) -> bool:
+    """A scikit-learn step configured with ``set_output(transform="polars")``."""
+    config = getattr(est, "_sklearn_output_config", None) or {}
+    return config.get("transform") == "polars"
 
 
 def _is_passthrough(step: Any) -> bool:
@@ -279,6 +319,8 @@ def _clip_bound(bound: Any) -> float | None:
 def _function_transformer(est: Any, frame: Frame, ctx: Context) -> Frame:
     if est.func is None:
         return frame
+    if ctx.polars_input and _func_name(est.func) is None:
+        return compile_polars_step(est, frame, ctx)
     x = ctx.matrix(frame)
     return ctx.block(_apply_func(est.func, est.kw_args, x, ctx, "func"), frame.names, False)
 
@@ -481,12 +523,41 @@ def _encode_lookup(
     keys: np.ndarray[Any, Any],
     values: np.ndarray[Any, Any],
     default: Any,
+    meta: ColMeta | None = None,
 ) -> Value:
-    """``values[k]`` where ``column == keys[k]`` (NaN matches a NaN key), else ``default``."""
+    """``values[k]`` where ``column == keys[k]`` (NaN matches a NaN key), else ``default``.
+
+    A Polars-normalised string column (``meta.fold``) is matched with one
+    ``RegexFullMatch`` per category instead (the normalised string never exists).
+    """
     g = ctx.graph
+    if meta is not None and meta.temporal:
+        raise Unsupported(
+            "a datetime column reaches an encoder",
+            "extract calendar fields first (Polars .dt.hour(), ...)",
+            DiagnosticCode.SCHEMA_ERROR,
+        )
+    if meta is not None and meta.fold is not None:
+        source = g.op("Squeeze", column, axes=[1])
+        matches = fold_match(ctx, source, meta.fold, [str(k) for k in keys])
+        out = g.op(
+            "Where",
+            g.op("Equal", source, source),
+            g.scalar(default, _dtype(values)),
+            g.scalar(default, _dtype(values)),
+        )
+        for k in range(len(keys) - 1, -1, -1):
+            m = matches[k]
+            if m is not None:
+                out = g.op("Where", m, g.scalar(values[k].item(), _dtype(values)), out)
+        return g.op("Unsqueeze", out, axes=[1])
     if dtype is not DType.STRING and column.dtype is not DType.FLOAT64:
         column = g.op("Cast", column, to=DType.FLOAT64.value)
     return g.op("LabelEncoder", column, keys=keys, values=values, default=default)
+
+
+def _dtype(values: np.ndarray[Any, Any]) -> DType:
+    return DType.INT64 if values.dtype.kind in "iu" else DType.FLOAT64
 
 
 def _one_hot(est: Any, frame: Frame, ctx: Context) -> Frame:
@@ -501,6 +572,7 @@ def _one_hot(est: Any, frame: Frame, ctx: Context) -> Frame:
     parts: list[Frame] = []
     names = _names(est, sum(est._n_features_outs), "onehot")
     offset = 0
+    metas = frame.metas
     for i, ((column, dtype), cats) in enumerate(
         zip(ctx.columns(frame), est.categories_, strict=True)
     ):
@@ -514,7 +586,9 @@ def _one_hot(est: Any, frame: Frame, ctx: Context) -> Frame:
         width = int(est._n_features_outs[i])
         if width == 0:  # e.g. drop="first" on a single-category column
             continue
-        col_index = _encode_lookup(ctx, column, dtype, keys, out_col[:-1], int(out_col[-1]))
+        col_index = _encode_lookup(
+            ctx, column, dtype, keys, out_col[:-1], int(out_col[-1]), metas[i]
+        )
         hot = g.op("Equal", col_index, g.const(np.arange(width, dtype=np.int64)))
         parts.append(
             ctx.block(g.op("Cast", hot, to=ctx.ftype.value), names[offset : offset + width], True)
@@ -535,6 +609,7 @@ def _ordinal(est: Any, frame: Frame, ctx: Context) -> Frame:
         )
     unknown = float(est.unknown_value) if use_unknown else math.nan
     parts = []
+    metas = frame.metas
     for i, ((column, dtype), cats) in enumerate(
         zip(ctx.columns(frame), est.categories_, strict=True)
     ):
@@ -544,7 +619,7 @@ def _ordinal(est: Any, frame: Frame, ctx: Context) -> Frame:
         if i in missing:
             out[code == missing[i]] = float(est.encoded_missing_value)
         out[~valid] = unknown
-        encoded = _encode_lookup(ctx, column, dtype, keys, out[:-1], float(out[-1]))
+        encoded = _encode_lookup(ctx, column, dtype, keys, out[:-1], float(out[-1]), metas[i])
         if ctx.ftype is not DType.FLOAT64:
             encoded = g.op("Cast", encoded, to=ctx.ftype.value)
         parts.append(ctx.block(encoded, [frame.names[i]], True))

@@ -259,10 +259,11 @@ class _Bisector:
         if built.model is None:
             return "unknown"
         task = built.model.manifest.task
+        source = _Chained(est) if type(est).__name__ == "Pipeline" else est
         for out in outputs(task, built.hard_proba, built.transform_discrete):
             try:
                 with quiet():
-                    expected = out.ref(est, row)
+                    expected = out.ref(source, row)
             except Exception:
                 return "unknown"
             try:
@@ -278,13 +279,40 @@ class _Bisector:
         """Step ``i`` compiled alone and fed scikit-learn's output of ``pipe[:i]``."""
         if i == 0:
             return self.status(pipe.steps[0][1], row, sample)
-        prefix = pipe[:i]
+        prefix = _Chained(pipe[:i])
         with quiet():
             z_sample, z_row = (
                 _as_sample(prefix.transform(sample)),
                 _as_sample(prefix.transform(row)),
             )
         return self.status(pipe.steps[i][1], z_row, z_sample)
+
+
+class _Chained:
+    """A fitted ``Pipeline`` (prefix) run step by step.
+
+    ``Pipeline.transform`` refuses to run when its last step has no fitted attributes,
+    which is the case for stateless custom steps (a Polars feature step).
+    """
+
+    def __init__(self, pipe: Any) -> None:
+        self.steps = [s for _, s in pipe.steps if s is not None and s != "passthrough"]
+
+    def transform(self, X: Any) -> Any:
+        for step in self.steps:
+            X = step.transform(X)
+        return X
+
+    def _last(self, method: str, X: Any) -> Any:
+        for step in self.steps[:-1]:
+            X = step.transform(X)
+        return getattr(self.steps[-1], method)(X)
+
+    def predict(self, X: Any) -> Any:
+        return self._last("predict", X)
+
+    def predict_proba(self, X: Any) -> Any:
+        return self._last("predict_proba", X)
 
 
 def _as_sample(x: Any) -> Any:

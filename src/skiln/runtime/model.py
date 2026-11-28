@@ -13,6 +13,7 @@ Graph I/O conventions (fixed by manifest schema 1.0):
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
 import os
 from collections.abc import Mapping, Sequence
@@ -22,7 +23,7 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 
-from skiln.ir.types import STRING_NULL, ColumnSchema, DType
+from skiln.ir.types import STRING_NULL, ColumnSchema, DType, parse_temporal
 from skiln.runtime.bundle import BundleIntegrityError, read_bundle, write_bundle
 from skiln.runtime.manifest import BundleManifest
 
@@ -195,6 +196,8 @@ def _coerce(values: Any, col: ColumnSchema) -> np.ndarray[Any, Any]:
         arr = arr[:, 0]
     if arr.ndim != 1:
         raise InputValidationError(f"column {col.name!r} must be 1-D, got shape {arr.shape}")
+    if col.temporal is not None:
+        return _coerce_temporal(arr, col)
     if col.dtype is DType.STRING:
         return _coerce_strings(arr, col)
     if arr.dtype == object:
@@ -284,10 +287,73 @@ def _integral(arr: np.ndarray[Any, Any]) -> bool:
 
 
 def _is_null(v: object) -> bool:
-    """None, NaN, or ``pandas.NA`` (duck-typed: serving never imports pandas)."""
-    if v is None or type(v).__name__ == "NAType":
+    """None, NaN, ``pandas.NA`` or ``NaT`` (duck-typed: serving never imports pandas)."""
+    if v is None or type(v).__name__ in ("NAType", "NaTType"):
         return True
+    if isinstance(v, np.datetime64):
+        return bool(np.isnat(v))
     return isinstance(v, float | np.floating) and math.isnan(v)
+
+
+_NAT = np.iinfo(np.int64).min
+
+
+def _coerce_temporal(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
+    """Datetimes as int64 epochs in the column's unit (days for a date); nulls -> NaT.
+
+    Accepts datetime64 arrays (what pandas and polars ``to_numpy`` give) and object
+    arrays of ``datetime``/``date``/pandas ``Timestamp`` values (timezone-aware values are
+    converted to UTC) or nulls. Integers and strings are rejected: their unit is ambiguous.
+    """
+    assert col.temporal is not None
+    unit, _ = parse_temporal(col.temporal)
+    np_unit = "D" if unit == "d" else unit
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64)
+    if arr.dtype.kind == "M":
+        return _to_epoch(arr, np_unit, col)
+    if arr.dtype != object:
+        raise InputValidationError(
+            f"column {col.name!r} ({col.temporal}) needs datetime values, got {arr.dtype}"
+        )
+    items: list[Any] = []
+    for v in arr:
+        if _is_null(v) or type(v).__name__ == "NaTType":
+            items.append(np.datetime64("NaT", "ns"))
+            continue
+        if hasattr(v, "to_datetime64"):  # pandas Timestamp (keeps nanoseconds)
+            if getattr(v, "tzinfo", None) is not None:
+                v = v.tz_convert("UTC").tz_localize(None)
+            items.append(v.to_datetime64())
+        elif hasattr(v, "isoformat") and hasattr(v, "year"):  # datetime / date
+            if getattr(v, "tzinfo", None) is not None:
+                v = v.astimezone(_dt.UTC).replace(tzinfo=None)
+            items.append(np.datetime64(v))
+        else:
+            raise InputValidationError(
+                f"column {col.name!r} ({col.temporal}) needs datetime values, got "
+                f"{type(v).__name__} value {v!r}"
+            )
+    values = np.array(items, dtype=f"datetime64[{'ns' if np_unit == 'D' else np_unit}]")
+    return _to_epoch(values, np_unit, col)
+
+
+def _to_epoch(arr: np.ndarray[Any, Any], np_unit: str, col: ColumnSchema) -> np.ndarray[Any, Any]:
+    nat = np.isnat(arr)
+    if nat.any() and not col.nullable:
+        raise InputValidationError(f"column {col.name!r} is not nullable but contains NaT")
+    if np_unit == "D":  # floor to whole days, as a Date column holds
+        out = arr.astype("datetime64[D]").astype(np.int64)
+    else:
+        with np.errstate(over="raise"):
+            try:
+                out = arr.astype(f"datetime64[{np_unit}]").astype(np.int64)
+            except FloatingPointError as exc:
+                raise InputValidationError(
+                    f"column {col.name!r} has datetimes out of range"
+                ) from exc
+    out[nat] = _NAT
+    return out
 
 
 def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[Any, Any]:
