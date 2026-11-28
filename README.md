@@ -76,7 +76,27 @@ serving in a minimal container, and checking an external runtime with `--runner`
 
 ## Benchmarks
 
-<!-- scorecard-summary -->
+All 25 Ring-1 out-of-distribution pipelines (scikit-learn gallery, Kaggle-style Polars
+features, skrub / GBDT stacks, hard walls) pass parity on held-out and adversarial rows.
+Warm medians per call on an Intel i9-14900HX (32 threads), Python 3.12, ONNX Runtime
+1.32, every library at its default threading; source is the fitted pipeline's own
+`predict` / `predict_proba`:
+
+| Target | Pipelines | Max prediction error | Median ORT latency, `N = 1` | Speedup vs source, `N = 1` | Speedup, `N = 256` | Median bundle |
+| --- | ---: | --- | ---: | --- | --- | ---: |
+| `onnx-strict` | 18 | 2.9e-6 abs (XGBoost float32 output), probabilities 9.5e-8 | 0.13 ms | **23x** median (3.8x-287x) | **7.3x** median (1.1x-193x) | 42 kB |
+| `onnx-boundary` | 2 | 0 | 0.27 ms | 8.5x median (5.2x-11.8x) | 1.5x median (0.4x-2.6x) | 26 kB |
+| `split-auto` | 5 | 4.7e-10 | 0.75 ms | 2.7x median (1.0x-4.2x) | 2.3x median (0.6x-2.8x) | 29 kB |
+
+The tiers are not free: the `onnx-boundary` string codec is plain Python, so the ingress
+pipeline is 0.4x the source at `N = 256` (5.2x at `N = 1`), and a `split-auto` bundle is
+only as fast as its Python prefix (0.6x with a `GapEncoder` prefix in batch). The full
+per-pipeline table (parity, exact columns, node counts, sizes, serving isolation) is in
+[`docs/scorecard.md`](docs/scorecard.md). Reproduce it with:
+
+```console
+uv run python benchmarks/ood_scorecard.py --output docs/scorecard.md
+```
 
 ## What compiles
 
