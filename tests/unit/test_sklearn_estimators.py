@@ -351,3 +351,57 @@ def test_subclasses_are_not_compiled_as_their_parent() -> None:
 
     report = skiln.check(Scaled().fit(X, Y), X[:10])
     assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+
+
+# --------------------------------------------------------------------------- review regressions
+
+
+@pytest.mark.parametrize(
+    ("multi_class", "solver", "ovr"),
+    [
+        ("deprecated", "liblinear", True),  # scikit-learn 1.5-1.7 default with liblinear
+        ("auto", "liblinear", True),
+        ("multinomial", "liblinear", True),  # liblinear has no multinomial mode
+        ("ovr", "lbfgs", True),
+        ("deprecated", "lbfgs", False),
+        ("auto", "lbfgs", False),
+    ],
+)
+def test_liblinear_logistic_regression_is_one_vs_rest(
+    multi_class: str, solver: str, ovr: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from skiln.frontends.sklearn_walker import _is_ovr
+
+    assert _is_ovr(SimpleNamespace(multi_class=multi_class, solver=solver)) is ovr
+
+
+def test_gradient_boosting_with_stratified_dummy_init_is_rejected() -> None:
+    from sklearn.dummy import DummyClassifier
+
+    gb = GradientBoostingClassifier(
+        init=DummyClassifier(strategy="stratified", random_state=0), n_estimators=3
+    ).fit(X, Y_MULTI)
+    report = skiln.check(gb, X)
+    assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+    assert "stratified" in report.errors[0].message
+    deterministic = GradientBoostingClassifier(
+        init=DummyClassifier(strategy="prior"), n_estimators=3
+    ).fit(X, Y_MULTI)
+    exports(deterministic, X[:50])
+
+
+@pytest.mark.parametrize(("lam", "sign"), [(0.0, 1.0), (2.0, -1.0)])
+def test_yeo_johnson_inverse_at_lambda_0_and_2_uses_expm1(lam: float, sign: float) -> None:
+    """``exp(y) - 1`` loses ~4 significant digits for ``y ~ 1e-13``; expm1 keeps them all."""
+    y = sign * (1e-12 + 1e-13 * np.abs(X[:, 0]))
+    ttr = TransformedTargetRegressor(
+        LinearRegression(), transformer=PowerTransformer(standardize=False)
+    ).fit(X, y)
+    ttr.transformer_.lambdas_[:] = lam
+    raw = ttr.regressor_.predict(X)
+    assert np.all(np.sign(raw) == sign)
+    exact = np.expm1(raw) if lam == 0.0 else -np.expm1(-raw)
+    model = exports(ttr, X)  # scikit-learn's exp(y) - 1 agrees within atol
+    np.testing.assert_allclose(model.predict(X), exact, rtol=1e-12, atol=0)

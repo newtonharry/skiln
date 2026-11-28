@@ -261,6 +261,8 @@ def _expm1(lw: _Lowering, node: IRNode) -> None:
 def _clip(lw: _Lowering, node: IRNode) -> None:
     (x,), out = node.inputs, node.outputs[0]
     lo, hi = node.attrs.get("min"), node.attrs.get("max")
+    if any(b is not None and np.ndim(b) != 0 for b in (lo, hi)):
+        raise _Unsupported("Clip bounds must be scalars")
     bounds = [None if b is None else lw.const(b, x.dtype) for b in (lo, hi)]
     lw.emit("Clip", [x, *bounds], out=out)
 
@@ -287,7 +289,9 @@ def _constant_of_shape(lw: _Lowering, node: IRNode) -> None:
 
 def _label_encoder(lw: _Lowering, node: IRNode) -> None:
     keys, values = node.attrs["keys"], node.attrs["values"]
-    if np.asarray(keys).dtype.kind == "f" and len(np.unique(keys)) != len(keys):
+    arr = np.asarray(keys)
+    n_unique = len(np.unique(arr)) if arr.dtype.kind == "f" else len(set(arr.tolist()))
+    if n_unique != len(arr):  # np.unique treats NaN keys as equal
         raise _Unsupported("LabelEncoder keys must be unique")
     default = np.asarray([node.attrs["default"]], dtype=values.dtype)
     attrs = {"keys_tensor": keys, "values_tensor": values, "default_tensor": default}
@@ -297,6 +301,8 @@ def _label_encoder(lw: _Lowering, node: IRNode) -> None:
 def _tree_ensemble(lw: _Lowering, node: IRNode) -> None:
     spec: TreeEnsembleSpec = node.attrs["spec"]
     (x,), out = node.inputs, node.outputs[0]
+    if spec.post_transform not in ("NONE", "PROBIT", "LOGISTIC", "SOFTMAX"):
+        raise _Unsupported(f"TreeEnsemble post_transform {spec.post_transform!r} is not supported")
     if spec.post_transform == "PROBIT" and spec.base_values is not None:
         raise _Unsupported("PROBIT post_transform cannot be combined with base_values")
     spec = _rewrite_neq(spec)

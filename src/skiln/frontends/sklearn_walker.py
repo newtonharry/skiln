@@ -40,6 +40,8 @@ def compile_step(est: Any, frame: Frame, ctx: Context, name: str | None = None) 
     ctx.path = path
     try:
         with ctx.graph.scope(Provenance(path, cls)):
+            if _is_sklearn(est):
+                _check_fitted(est)
             if cls in _CONTAINERS and _is_sklearn(est):
                 return _CONTAINERS[cls](est, frame, ctx)
             if cls in _TRANSFORMERS and _is_sklearn(est):
@@ -79,6 +81,19 @@ def _is_sklearn(est: Any) -> bool:
     return getattr(importlib.import_module(module), type(est).__name__, None) is type(est)
 
 
+def _check_fitted(est: Any) -> None:
+    """scikit-learn's own fittedness test; stateless steps (``requires_fit=False``) pass."""
+    from sklearn.exceptions import NotFittedError
+    from sklearn.utils.validation import check_is_fitted
+
+    try:
+        check_is_fitted(est)
+    except NotFittedError as exc:
+        raise Unsupported(
+            f"{type(est).__name__} is not fitted", "fit the pipeline before exporting"
+        ) from exc
+
+
 def _names(est: Any, n: int, prefix: str) -> list[str]:
     try:
         names = [str(x) for x in est.get_feature_names_out()]
@@ -93,6 +108,11 @@ def _const(ctx: Context, values: Any) -> Value:
 
 def _is_nan(value: Any) -> bool:
     return isinstance(value, float | np.floating) and math.isnan(value)
+
+
+def _is_null(value: Any) -> bool:
+    """None, NaN or ``pandas.NA``: values scikit-learn reads as a missing value."""
+    return value is None or _is_nan(value) or type(value).__name__ == "NAType"
 
 
 # ============================================================================ containers
@@ -114,23 +134,39 @@ def _is_passthrough(step: Any) -> bool:
 
 
 def _column_transformer(est: Any, frame: Frame, ctx: Context) -> Frame:
-    weights = est.transformer_weights or {}
-    parts: list[Frame] = []
-    failures: list[Unsupported] = []
+    branches = []
     for name, trans, _ in est.transformers_:
         indices = list(est._transformer_to_input_indices.get(name, []))
-        if (isinstance(trans, str) and trans == "drop") or not indices:
-            continue
-        sub = ctx.select(frame, indices)
+        if not (isinstance(trans, str) and trans == "drop") and indices:
+            branches.append((name, trans, ctx.select(frame, indices)))
+    return _branches(branches, est.transformer_weights, ctx)
+
+
+def _feature_union(est: Any, frame: Frame, ctx: Context) -> Frame:
+    branches = [
+        (name, trans, frame)
+        for name, trans in est.transformer_list
+        if not (isinstance(trans, str) and trans == "drop")
+    ]
+    return _branches(branches, est.transformer_weights, ctx)
+
+
+def _branches(
+    branches: list[tuple[str, Any, Frame]], weights: dict[str, float] | None, ctx: Context
+) -> Frame:
+    """Compile parallel branches and concatenate them, reporting every failing branch."""
+    parts: list[Frame] = []
+    failed = False
+    for name, trans, sub in branches:
         try:
             out = sub if _is_passthrough(trans) else compile_transform(trans, sub, ctx, name)
         except Unsupported as exc:  # keep compiling siblings so check() reports them all
             if not isinstance(exc, AlreadyReported):
                 ctx.diagnostics.append(exc.diagnostic())
-            failures.append(exc)
+            failed = True
             continue
-        parts.append(_weighted(out, weights.get(name), ctx))
-    if failures:
+        parts.append(_weighted(out, (weights or {}).get(name), ctx))
+    if failed:
         raise AlreadyReported()
     return Frame.concat(parts)
 
@@ -140,17 +176,6 @@ def _weighted(frame: Frame, weight: float | None, ctx: Context) -> Frame:
         return frame
     value = ctx.graph.op("Mul", ctx.matrix(frame), ctx.graph.scalar(float(weight), ctx.ftype))
     return ctx.block(value, frame.names, False)
-
-
-def _feature_union(est: Any, frame: Frame, ctx: Context) -> Frame:
-    weights = est.transformer_weights or {}
-    parts = []
-    for name, trans in est.transformer_list:
-        if isinstance(trans, str) and trans == "drop":
-            continue
-        out = frame if _is_passthrough(trans) else compile_transform(trans, frame, ctx, name)
-        parts.append(_weighted(out, weights.get(name), ctx))
-    return Frame.concat(parts)
 
 
 def _transformed_target(est: Any, frame: Frame, ctx: Context) -> Head:
@@ -212,7 +237,7 @@ def _apply_func(func: Any, kw: dict[str, Any] | None, x: Value, ctx: Context, wh
         hi = kw.pop("a_max", kw.pop("max", None))
         if kw:
             raise Unsupported(f"np.clip keyword arguments {sorted(kw)} are not supported")
-        return g.op("Clip", x, min=lo, max=hi)
+        return g.op("Clip", x, min=_clip_bound(lo), max=_clip_bound(hi))
     if kw:
         raise Unsupported(
             f"keyword arguments for np.{name} are not supported", code=DiagnosticCode.UDF_REJECTED
@@ -227,6 +252,24 @@ def _apply_func(func: Any, kw: dict[str, Any] | None, x: Value, ctx: Context, wh
         return g.op("Mul", x, x)
     assert name == "cbrt"  # sign(x) * |x| ** (1/3)
     return g.op("Mul", g.op("Sign", x), g.op("Pow", g.op("Abs", x), g.scalar(1 / 3, ctx.ftype)))
+
+
+def _clip_bound(bound: Any) -> float | None:
+    """A scalar, non-NaN ``np.clip`` bound: ONNX ``Clip`` takes scalar ``min``/``max`` only."""
+    if bound is None:
+        return None
+    if np.ndim(bound) != 0:
+        raise Unsupported(
+            f"np.clip bound {bound!r} is not a scalar",
+            "clip each column with its own FunctionTransformer in a ColumnTransformer",
+        )
+    try:
+        value = float(bound)
+    except (TypeError, ValueError) as exc:
+        raise Unsupported(f"np.clip bound {bound!r} is not a number") from exc
+    if math.isnan(value):
+        raise Unsupported("np.clip with a NaN bound is not supported")
+    return value
 
 
 # ============================================================================ preprocessors
@@ -302,7 +345,7 @@ def _missing_mask(frame: Frame, missing_values: Any, ctx: Context) -> tuple[Valu
         x = ctx.matrix(frame, DType.STRING)
         # shortcut: None and NaN both arrive as STRING_NULL; scikit-learn only treats NaN as
         # missing for missing_values=np.nan (None == None only for missing_values=None).
-        token = STRING_NULL if missing_values is None or _is_nan(missing_values) else missing_values
+        token = STRING_NULL if _is_null(missing_values) else missing_values
         if not isinstance(token, str):
             raise Unsupported(f"missing_values={missing_values!r} cannot match string columns")
         return x, g.op("Equal", x, g.scalar(token, DType.STRING))
@@ -312,9 +355,15 @@ def _missing_mask(frame: Frame, missing_values: Any, ctx: Context) -> tuple[Valu
             "impute string and numeric columns in separate ColumnTransformer branches",
         )
     x = ctx.matrix(frame)
-    if missing_values is None or _is_nan(missing_values):
+    if _is_null(missing_values):
         return x, g.op("IsNaN", x)
-    return x, g.op("Equal", x, g.scalar(float(missing_values), ctx.ftype))
+    try:
+        value = float(missing_values)
+    except (TypeError, ValueError) as exc:
+        raise Unsupported(
+            f"missing_values={missing_values!r} cannot match numeric columns"
+        ) from exc
+    return x, g.op("Equal", x, g.scalar(value, ctx.ftype))
 
 
 def _simple_imputer(est: Any, frame: Frame, ctx: Context) -> Frame:
@@ -339,7 +388,14 @@ def _simple_imputer(est: Any, frame: Frame, ctx: Context) -> Frame:
             else g.op("Gather", mask, g.const(cols, DType.INT64), axis=1)
         )
         if is_string:
-            fill = g.const(np.array([str(s) for s in stats[idx]], dtype=object))
+            if not all(isinstance(s, str) for s in stats[idx]):
+                raise Unsupported(
+                    f"SimpleImputer fills string columns with non-string values "
+                    f"{[s for s in stats[idx] if not isinstance(s, str)]!r}",
+                    "use strategy='most_frequent' or a string fill_value, and drop "
+                    "all-missing string columns",
+                )
+            fill = g.const(np.array(list(stats[idx]), dtype=object))
         else:
             fill = _const(ctx, np.asarray(stats[idx], dtype=np.float64))
         parts.append(ctx.block(g.op("Where", mv, fill, xv), names, is_string))
@@ -373,9 +429,21 @@ def _missing_indicator(est: Any, frame: Frame, ctx: Context) -> Frame:
 def _category_keys(cats: np.ndarray[Any, Any], dtype: DType) -> tuple[np.ndarray[Any, Any], bool]:
     """LabelEncoder keys for ``categories_[i]`` and whether the input is matched as strings."""
     if dtype is DType.STRING:
-        if not all(isinstance(c, str) or c is None or _is_nan(c) for c in cats):
+        if not all(isinstance(c, str) or _is_null(c) for c in cats):
             raise Unsupported("string column has non-string categories")
-        keys = [STRING_NULL if (c is None or _is_nan(c)) else c for c in cats]
+        if STRING_NULL in [c for c in cats if isinstance(c, str)]:
+            raise Unsupported(
+                f"category {STRING_NULL!r} is skiln's reserved null token",
+                "rename that category before fitting",
+                DiagnosticCode.SCHEMA_ERROR,
+            )
+        if sum(_is_null(c) for c in cats) > 1:  # both arrive as STRING_NULL
+            raise Unsupported(
+                "string column has more than one missing-value category (e.g. None and NaN)",
+                "normalise missing values to one representation (e.g. np.nan) before fitting",
+                DiagnosticCode.SCHEMA_ERROR,
+            )
+        keys = [STRING_NULL if _is_null(c) else c for c in cats]
         return np.array(keys, dtype=object), True
     if cats.dtype.kind == "O" and any(isinstance(c, str) for c in cats):
         raise Unsupported("numeric column has string categories")
@@ -441,6 +509,8 @@ def _one_hot(est: Any, frame: Frame, ctx: Context) -> Frame:
             code = np.where(code > d, code - 1, code)
         out_col = np.where(valid, code, -1).astype(np.int64)  # -1: no output column set
         width = int(est._n_features_outs[i])
+        if width == 0:  # e.g. drop="first" on a single-category column
+            continue
         col_index = _encode_lookup(ctx, column, dtype, keys, out_col[:-1], int(out_col[-1]))
         hot = g.op("Equal", col_index, g.const(np.arange(width, dtype=np.int64)))
         parts.append(
@@ -564,6 +634,11 @@ def _spline(est: Any, frame: Frame, ctx: Context) -> Frame:
     x = ctx.matrix(frame)
     if getattr(est, "sparse_output", False):
         ctx.warn("sparse_output=True: the graph produces the same values densely")
+    if est.extrapolation == "error":
+        ctx.warn(
+            "extrapolation='error' raises in scikit-learn for values outside the training "
+            "range; the graph continues the edge polynomials instead"
+        )
     blocks = []
     names = _names(est, int(est.n_features_out_), "spline")
     n_out = len(names) // len(est.bsplines_)
@@ -755,12 +830,12 @@ def _yeo_johnson_inverse(ctx: Context, y: Value, lam: np.ndarray[Any, Any]) -> V
         ),
         one,
     )
-    if zero.any():
-        pos = g.op("Where", g.const(zero), g.op("Sub", g.op("Exp", y), one), pos)
+    if zero.any():  # expm1: scikit-learn's exp(y) - 1, without its cancellation
+        pos = g.op("Where", g.const(zero), g.op("Expm1", y), pos)
     base = g.op("Add", g.op("Mul", g.op("Neg", y), _const(ctx, two_safe)), one)
     neg = g.op("Sub", one, g.op("Pow", base, _const(ctx, 1 / two_safe)))
     if two.any():
-        neg = g.op("Where", g.const(two), g.op("Sub", one, g.op("Exp", g.op("Neg", y))), neg)
+        neg = g.op("Where", g.const(two), g.op("Neg", g.op("Expm1", g.op("Neg", y))), neg)
     return g.op("Where", g.op("GreaterOrEqual", y, g.scalar(0.0, ctx.ftype)), pos, neg)
 
 
@@ -847,9 +922,9 @@ def _linear_classifier(est: Any, frame: Frame, ctx: Context) -> Head:
 
 
 def _is_ovr(est: Any) -> bool:
-    """One-vs-rest LogisticRegression (only possible before scikit-learn 1.8)."""
-    multi = getattr(est, "multi_class", "deprecated")
-    return multi == "ovr" or (multi == "auto" and est.solver == "liblinear")
+    """One-vs-rest LogisticRegression: ``multi_class="ovr"`` (before scikit-learn 1.8) or
+    liblinear, which is always one-vs-rest (``multi_class`` may be "deprecated" in 1.5-1.7)."""
+    return getattr(est, "multi_class", "deprecated") == "ovr" or est.solver == "liblinear"
 
 
 _ESTIMATORS: dict[str, Estimator] = {

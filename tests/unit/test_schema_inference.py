@@ -160,3 +160,58 @@ def test_exported_schema_round_trips_through_the_manifest(tmp_path: object) -> N
         ColumnSchema("a", DType.FLOAT64, True),
         ColumnSchema("n", DType.INT64, False),
     )
+
+
+def test_duplicate_dataframe_columns_are_a_schema_error() -> None:
+    df = pd.DataFrame([[1.0, 2.0]], columns=["a", "a"])
+    fitted = StandardScaler().fit(np.ones((2, 2)))
+    report = skiln.check(fitted, df)
+    assert [(d.code, d.message) for d in report.errors] == [
+        (DiagnosticCode.SCHEMA_ERROR, "duplicate column names ['a']")
+    ]
+    with pytest.raises(skiln.PortabilityError, match="duplicate column names"):
+        skiln.export(fitted, df)
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        pd.DataFrame({"a": pd.Series([None, np.nan], dtype=object)}),
+        pd.DataFrame({"a": pd.Series([], dtype=object)}),
+        np.array([[None], [None]], dtype=object),
+    ],
+)
+def test_object_columns_without_values_have_no_inferable_dtype(sample: object) -> None:
+    schema, diags = infer_schema(sample, None, "float64")
+    assert schema is None
+    assert [d.code for d in diags] == [DiagnosticCode.SCHEMA_ERROR]
+    assert "all-null or empty object column" in diags[0].message
+
+
+def test_float32_nan_in_an_object_column_is_a_null() -> None:
+    df = pd.DataFrame(
+        {
+            "s": pd.Series(["a", np.float32("nan")], dtype=object),
+            "f": pd.Series([1.5, np.float32("nan")], dtype=object),
+        }
+    )
+    schema, diags = infer_schema(df, None, "float64")
+    assert diags == []
+    assert _cols(schema) == [("s", DType.STRING, True), ("f", DType.FLOAT64, True)]
+
+
+@pytest.mark.parametrize("frame", ["numpy", "pandas", "polars"])
+def test_uint64_values_beyond_int64_are_a_schema_error(frame: str) -> None:
+    def build(values: list[int]) -> object:
+        arr = np.array(values, dtype=np.uint64)
+        if frame == "numpy":
+            return arr[:, None]
+        return pd.DataFrame({"a": arr}) if frame == "pandas" else pl.DataFrame({"a": arr})
+
+    schema, diags = infer_schema(build([2**63, 1]), None, "float64")
+    assert schema is None
+    assert [d.code for d in diags] == [DiagnosticCode.SCHEMA_ERROR]
+    assert "do not fit int64" in diags[0].message
+    schema, diags = infer_schema(build([2**63 - 1, 1]), None, "float64")
+    assert diags == [] and schema is not None
+    assert schema.columns[0].dtype is DType.INT64

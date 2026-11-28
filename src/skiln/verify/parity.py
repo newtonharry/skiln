@@ -90,11 +90,12 @@ def compare(
     max_abs = max_rel = 0.0
     if flags.any():
         e, a = exp[:, flags], act[:, flags]
-        if e.dtype.kind in "OUST" or a.dtype.kind in "OUST":
-            bad[:, flags] = e.astype(object) != a.astype(object)
-        else:
+        if e.dtype.kind == "f" and a.dtype.kind == "f":  # float64 holds every float32 exactly
             e, a = e.astype(np.float64), a.astype(np.float64)
             bad[:, flags] = ~((e == a) | (np.isnan(e) & np.isnan(a)))
+        else:  # Python ==: exact for ints beyond 2**53 and mixed int/float, strings
+            both_nan = _nan_mask(e) & _nan_mask(a)
+            bad[:, flags] = (e.astype(object) != a.astype(object)) & ~both_nan
     cont = ~flags
     if cont.any():
         e = exp[:, cont].astype(np.float64)
@@ -111,6 +112,15 @@ def compare(
             max_abs = max_rel = math.inf
     rows = tuple(int(r) for r in np.flatnonzero(bad.any(axis=1)))
     return Check(name, n, not rows, max_abs, max_rel, rows)
+
+
+def _nan_mask(arr: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
+    if arr.dtype.kind == "f":
+        return np.isnan(arr)
+    if arr.dtype.kind == "O":
+        flat = [isinstance(v, float | np.floating) and math.isnan(v) for v in arr.ravel()]
+        return np.array(flat, dtype=bool).reshape(arr.shape)
+    return np.zeros(arr.shape, dtype=bool)
 
 
 def _outputs(
@@ -139,6 +149,10 @@ def verify(
 ) -> tuple[dict[str, Any], list[Diagnostic]]:
     """Run every parity check; returns the JSON-safe report and SKL007 diagnostics."""
     task = model.manifest.task
+    schema = model.manifest.input_schema
+    if schema.kind == "dataframe":  # extra / reordered columns, as infer_schema accepts them
+        cols = list(schema.names)
+        sample = sample[cols] if is_pandas(sample) else sample.select(cols)
     checks: list[Check] = []
     diagnostics: list[Diagnostic] = []
     batches = [("sample", sample), ("single_row", head(sample, 1))]

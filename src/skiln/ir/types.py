@@ -15,12 +15,14 @@ Precision = Literal["float64", "float32"]
 TARGET_TIERS: tuple[TargetTier, ...] = ("onnx-strict", "onnx-boundary", "split-auto")
 PRECISIONS: tuple[Precision, ...] = ("float64", "float32")
 
-STRING_NULL = "\x00skiln:null\x00"
+STRING_NULL = "\x1fskiln:null\x1f"
 """What a null in a nullable string column becomes at the graph boundary.
 
 ONNX string tensors have no null, so the serving runtime replaces None/NaN/NA in a
 nullable string column with this token, and compiled graphs test for it wherever
 scikit-learn tests for a missing category. Real strings equal to it are rejected.
+It contains no NUL: NumPy ``<U`` arrays silently strip trailing NULs, which would let a
+near-miss string compare equal to the token (or the token escape the check).
 """
 
 Dim = int | str | None

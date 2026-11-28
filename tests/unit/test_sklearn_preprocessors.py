@@ -6,10 +6,11 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.interpolate import BSpline
-from sklearn.compose import ColumnTransformer, make_column_selector
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor, make_column_selector
 from sklearn.decomposition import PCA
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import MissingIndicator, SimpleImputer
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.pipeline import FeatureUnion, Pipeline, make_pipeline
 from sklearn.preprocessing import (
     Binarizer,
@@ -29,7 +30,8 @@ from sklearn.preprocessing import (
 
 import skiln
 from skiln.ir.diagnostics import DiagnosticCode, Severity
-from tests.parity import assert_close, exports
+from skiln.ir.types import STRING_NULL
+from tests.parity import assert_close, dense, exports
 
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")  # unknown categories etc.
 RNG = np.random.default_rng(42)
@@ -439,3 +441,153 @@ def test_nested_column_transformer_errors_are_reported_once() -> None:
     report = skiln.check(outer, X)
     paths = sorted(d.provenance.step_path for d in report.errors if d.provenance)
     assert paths == [("fn",), ("inner", "pca")]
+
+
+# --------------------------------------------------------------------------- review regressions
+
+
+@pytest.mark.parametrize(
+    "est",
+    [
+        StandardScaler(),
+        OneHotEncoder(),
+        make_pipeline(StandardScaler(), LinearRegression()),
+        ColumnTransformer([("s", StandardScaler(), [0])]),
+        TransformedTargetRegressor(LinearRegression()),
+        LogisticRegression(),
+        RandomForestRegressor(),
+        FeatureUnion([("s", StandardScaler())]),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_unfitted_estimators_are_reported_not_raised(est: object) -> None:
+    report = skiln.check(est, X)
+    (error,) = report.errors
+    assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR
+    assert "is not fitted" in error.message
+    assert error.fix_hint == "fit the pipeline before exporting"
+    with pytest.raises(skiln.PortabilityError, match="not fitted"):
+        skiln.export(est, X)
+
+
+@pytest.mark.parametrize(
+    "est",
+    [
+        FunctionTransformer(np.log1p),
+        Binarizer(threshold=0.5),
+        Normalizer(),
+        make_pipeline(FunctionTransformer(np.abs), Normalizer()),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_stateless_steps_export_without_fit(est: object) -> None:
+    exports(est, np.abs(X) + 0.1)
+
+
+def _all_nan(n: int) -> np.ndarray:
+    return np.full((n, 2), np.nan)
+
+
+@pytest.mark.parametrize(
+    ("est", "sample"),
+    [
+        (ColumnTransformer([("d", "drop", [0, 1, 2])]).fit(X), X),
+        (FeatureUnion([("d", "drop")]).fit(X), X),
+        (SimpleImputer(keep_empty_features=False).fit(_all_nan(5)), _all_nan(5)),
+        (
+            OneHotEncoder(drop="first").fit(pd.DataFrame({"c": ["a"] * 4})),
+            pd.DataFrame({"c": ["a"] * 4}),
+        ),
+    ],
+    ids=["column_transformer_drop", "feature_union_drop", "imputer_all_empty", "onehot_drop"],
+)
+def test_zero_width_transforms_are_schema_errors(est: object, sample: object) -> None:
+    assert dense(est.transform(sample)).shape[1] == 0  # type: ignore[attr-defined]
+    report = skiln.check(est, sample)
+    assert [d.code for d in report.errors] == [DiagnosticCode.SCHEMA_ERROR]
+    assert "no columns" in report.errors[0].message
+    with pytest.raises(skiln.PortabilityError, match="no columns"):
+        skiln.export(est, sample)
+
+
+def test_one_hot_drop_first_with_a_single_category_column_keeps_other_columns() -> None:
+    df = pd.DataFrame({"one": ["a"] * 6, "two": ["x", "y", "x", "y", "y", "x"]})
+    model = exports(OneHotEncoder(drop="first").fit(df), df, exact=True)
+    assert model.manifest.output_schema.names == ("two_y",)
+
+
+def test_simple_imputer_with_pandas_na_missing_values() -> None:
+    df = pd.DataFrame({"a": [1.0, np.nan, 3.0, 4.0], "b": [np.nan, 2.0, 2.0, 5.0]})
+    exports(SimpleImputer(missing_values=pd.NA).fit(df), df)
+    exports(SimpleImputer(missing_values=pd.NA, add_indicator=True).fit(df), df)
+
+
+def test_simple_imputer_non_numeric_missing_value_on_numbers_is_unsupported() -> None:
+    imp = SimpleImputer().fit(X_NAN).set_params(missing_values="?")
+    report = skiln.check(imp, X_NAN)
+    assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+    assert "cannot match numeric columns" in report.errors[0].message
+
+
+def test_simple_imputer_non_string_fill_for_a_string_column_is_unsupported() -> None:
+    df = pd.DataFrame({"c": pd.Series(["a", np.nan, "b"], dtype=object)})
+    imp = SimpleImputer(strategy="constant", fill_value=0, keep_empty_features=True).fit(df)
+    assert imp.transform(df)[1, 0] == 0  # scikit-learn keeps the int, not "0"
+    report = skiln.check(imp, df)
+    assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+    assert "non-string values [0]" in report.errors[0].message
+
+
+@pytest.mark.parametrize("bounds", [{"a_min": [0.0, 0.0, 0.0]}, {"a_max": np.ones((1, 3))}])
+def test_clip_with_array_bounds_is_rejected(bounds: dict[str, object]) -> None:
+    ft = FunctionTransformer(np.clip, kw_args={"a_min": -1.0, "a_max": 1.0, **bounds}).fit(X)
+    report = skiln.check(ft, X)
+    assert [d.code for d in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+    assert "is not a scalar" in report.errors[0].message
+
+
+def test_clip_with_numpy_scalar_bounds_matches_numpy() -> None:
+    ft = FunctionTransformer(np.clip, kw_args={"a_min": np.float32(-0.5), "a_max": np.array(2.0)})
+    exports(ft.fit(X_NAN), PROBE)
+
+
+@pytest.mark.parametrize("encoder", [OneHotEncoder(handle_unknown="ignore"), OrdinalEncoder()])
+def test_none_and_nan_as_separate_categories_are_rejected(encoder: object) -> None:
+    df = pd.DataFrame({"c": pd.Series(["a", None, np.nan, "b"], dtype=object)})
+    encoder.fit(df)  # type: ignore[attr-defined]
+    assert len(encoder.categories_[0]) == 4  # type: ignore[attr-defined]
+    report = skiln.check(encoder, df)
+    assert [d.code for d in report.errors] == [DiagnosticCode.SCHEMA_ERROR]
+    assert "more than one missing-value category" in report.errors[0].message
+
+
+@pytest.mark.parametrize("encoder", [OneHotEncoder(handle_unknown="ignore"), OrdinalEncoder()])
+def test_null_token_as_a_training_category_is_rejected(encoder: object) -> None:
+    df = pd.DataFrame({"c": pd.Series(["a", STRING_NULL, np.nan], dtype=object)})
+    report = skiln.check(encoder.fit(df), df)  # type: ignore[attr-defined]
+    assert [d.code for d in report.errors] == [DiagnosticCode.SCHEMA_ERROR]
+    assert "reserved null token" in report.errors[0].message
+
+
+def test_feature_union_reports_every_failing_branch() -> None:
+    union = FeatureUnion(
+        [
+            ("pca", PCA(1)),
+            ("ok", StandardScaler()),
+            ("fn", FunctionTransformer(lambda x: x)),
+        ]
+    ).fit(X)
+    report = skiln.check(union, X)
+    found = {(d.code, d.provenance.step_path) for d in report.errors if d.provenance}
+    assert found == {
+        (DiagnosticCode.UNSUPPORTED_ESTIMATOR, ("pca",)),
+        (DiagnosticCode.UDF_REJECTED, ("fn",)),
+    }
+
+
+def test_spline_error_extrapolation_warns_that_the_graph_does_not_raise() -> None:
+    est = SplineTransformer(extrapolation="error").fit(X)
+    report = skiln.check(est, X)
+    assert report.ok
+    assert any("extrapolation='error'" in d.message for d in report.warnings)
+    exports(est, X)

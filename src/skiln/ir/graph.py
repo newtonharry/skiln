@@ -266,9 +266,7 @@ def infer(
             dim = shape[_norm_axis(axis, x.rank)]
             if isinstance(dim, int):
                 shape[axis] = len(range(*slice(start, end).indices(dim)))
-            elif start >= 0 and end >= start and end < 2**62:
-                shape[axis] = end - start
-            else:
+            else:  # a symbolic dim may be shorter than `end`: the length is unknown
                 shape[axis] = None
         return x.dtype, tuple(shape)
     if op == "Gather":

@@ -283,3 +283,54 @@ def _stump(
         post_transform=post,  # type: ignore[arg-type]
         base_values=base,
     )
+
+
+# --------------------------------------------------------------------------- review regressions
+
+
+def test_slice_of_a_symbolic_dim_has_unknown_length() -> None:
+    g = IRGraph()
+    x = g.input("x", DType.FLOAT64, ("N", 3))
+    assert g.op("Slice", x, starts=[0], ends=[5], axes=[0]).shape == (None, 3)
+    assert g.op("Slice", x, starts=[1], ends=[5], axes=[1]).shape == ("N", 2)
+    out = g.op("Slice", x, starts=[0], ends=[5], axes=[0])
+    g.output("y", out)
+    got = _run(g, {"x": np.ones((2, 3))})["y"]  # N = 2 < 5: two rows, not five
+    assert got.shape == (2, 3)
+
+
+def test_unknown_tree_post_transform_fails_closed() -> None:
+    spec = _stump(0.5, n_targets=2, post="SOFTMAX_ZERO")
+    g = IRGraph()
+    x = g.input("x", DType.FLOAT64, ("N", 1))
+    g.output("y", g.op("TreeEnsemble", x, spec=spec))
+    _, diagnostics = legalize(g, "onnx-strict")
+    (diag,) = diagnostics
+    assert diag.severity is Severity.ERROR and "SOFTMAX_ZERO" in diag.message
+
+
+def test_clip_with_array_bounds_fails_closed() -> None:
+    g = IRGraph()
+    x = g.input("x", DType.FLOAT64, ("N", 2))
+    g.output("y", g.op("Clip", x, min=np.array([0.0, 1.0]), max=2.0))
+    _, diagnostics = legalize(g, "onnx-strict")
+    (diag,) = diagnostics
+    assert diag.severity is Severity.ERROR and "scalars" in diag.message
+
+
+@pytest.mark.parametrize(
+    ("dtype", "keys"),
+    [
+        (DType.STRING, np.array(["a", "b", "a"], dtype=object)),
+        (DType.INT64, np.array([1, 2, 1], dtype=np.int64)),
+        (DType.FLOAT64, np.array([np.nan, 1.0, np.nan])),
+    ],
+)
+def test_label_encoder_duplicate_keys_fail_closed(dtype: DType, keys: np.ndarray) -> None:
+    g = IRGraph()
+    x = g.input("x", dtype, ("N",))
+    values = np.arange(3, dtype=np.int64)
+    g.output("y", g.op("LabelEncoder", x, keys=keys, values=values, default=-1))
+    _, diagnostics = legalize(g, "onnx-strict")
+    (diag,) = diagnostics
+    assert diag.severity is Severity.ERROR and "unique" in diag.message

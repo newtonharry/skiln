@@ -297,3 +297,83 @@ def test_nullable_string_columns_map_nulls_to_the_null_token(
     np.testing.assert_array_equal(out, [[2.0, 1.0], [2.0, 0.0]])  # the null token is not "syd*"
     with pytest.raises(skiln.InputValidationError, match="reserved null token"):
         model.transform({"a": [1.0], "city": [STRING_NULL]})
+
+
+# --------------------------------------------------------------------------- review regressions
+
+
+NEAR_MISSES = [
+    STRING_NULL[:-1],
+    STRING_NULL[1:],
+    "\x00skiln:null\x00",  # the old NUL-terminated token
+    "\x00skiln:null",  # what a <U array made of the old token
+    "skiln:null",
+]
+STRING_CONTAINERS = {
+    "object": lambda v: np.array(v, dtype=object),
+    "unicode": lambda v: np.array([x for x in v if x is not None], dtype=str),
+    "stringdtype": lambda v: np.array(
+        [x for x in v if x is not None], dtype=np.dtypes.StringDType()
+    ),
+    "pandas": lambda v: pd.Series(v, dtype=object),
+    "pandas_string": lambda v: pd.Series(v, dtype="string"),
+    "polars": lambda v: pl.Series(v, dtype=pl.String),
+}
+
+
+def _nullable_city_model(transform_model: PortableModel) -> PortableModel:
+    nullable = replace(
+        transform_model.manifest,
+        input_schema=replace(
+            transform_model.manifest.input_schema,
+            columns=(ColumnSchema("a", DType.FLOAT64), ColumnSchema("city", DType.STRING)),
+        ),
+    )
+    return PortableModel(transform_model.onnx_bytes, nullable)
+
+
+def _city_feed(model: PortableModel, city: Any) -> list[Any]:
+    return model._feeds({"a": np.ones(len(city)), "city": city})["city"].tolist()  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize("container", sorted(STRING_CONTAINERS))
+def test_null_token_is_rejected_exactly_in_every_string_container(
+    transform_model: PortableModel, container: str
+) -> None:
+    """The token itself is rejected; strings that differ from it by a byte pass unchanged."""
+    model = _nullable_city_model(transform_model)
+    make = STRING_CONTAINERS[container]
+    with pytest.raises(skiln.InputValidationError, match="reserved null token"):
+        _city_feed(model, make(["syd", STRING_NULL]))
+    near = make(["syd", *NEAR_MISSES])
+    assert _city_feed(model, near) == [str(v) for v in near]  # <U strips trailing NULs itself
+
+
+@pytest.mark.parametrize("container", ["object", "pandas", "pandas_string", "polars"])
+def test_nulls_become_the_token_next_to_near_miss_strings(
+    transform_model: PortableModel, container: str
+) -> None:
+    model = _nullable_city_model(transform_model)
+    values = _city_feed(model, STRING_CONTAINERS[container]([None, *NEAR_MISSES]))
+    assert values == [STRING_NULL, *NEAR_MISSES]
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max, reason="longdouble is float64 here"
+)
+@pytest.mark.parametrize("dtype", [DType.FLOAT64, DType.FLOAT32])
+def test_object_longdouble_beyond_float64_is_an_input_error(dtype: DType) -> None:
+    col = ColumnSchema("x", dtype)
+    with pytest.raises(skiln.InputValidationError, match="beyond"):  # and no RuntimeWarning
+        _coerce(np.array([np.longdouble("1e400"), 1.0], dtype=object), col)
+    with pytest.raises(skiln.InputValidationError, match="beyond"):
+        _coerce(np.array([-np.longdouble("1e400")], dtype=object), col)
+    out = _coerce(np.array([np.longdouble("1.5"), np.longdouble("inf"), None], dtype=object), col)
+    np.testing.assert_array_equal(out, np.array([1.5, np.inf, np.nan], dtype=out.dtype))
+
+
+def test_object_values_beyond_float32_are_rejected_for_float32_columns() -> None:
+    col = ColumnSchema("x", DType.FLOAT32)
+    for big in (np.float64(1e300), 10**39):
+        with pytest.raises(skiln.InputValidationError, match=r"\(float32\) has finite values"):
+            _coerce(np.array([big], dtype=object), col)

@@ -245,6 +245,10 @@ def _coerce_objects(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[
                 f"column {col.name!r} must be numeric, got {type(v).__name__} value {v!r}"
             )
     if col.dtype in _FLOATS:
+        limit = np.finfo(np.float64).max
+        for v in values:  # e.g. np.longdouble: float(v) would warn and become inf
+            if isinstance(v, np.floating) and np.isfinite(v) and abs(v) > limit:
+                raise InputValidationError(f"column {col.name!r} has a value beyond float64")
         try:
             floats = [math.nan if _is_null(v) else float(v) for v in values]
         except OverflowError as exc:
@@ -299,7 +303,7 @@ def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[
         out[nulls] = STRING_NULL
     if not all(isinstance(v, str) for v in out):
         raise InputValidationError(f"column {col.name!r} must contain only str values")
-    if (out[~nulls] == STRING_NULL).any():
+    if any(v == STRING_NULL for v in out[~nulls]):  # Python ==: exact, NUL-safe
         raise InputValidationError(
             f"column {col.name!r} contains skiln's reserved null token {STRING_NULL!r}"
         )

@@ -63,6 +63,10 @@ def infer_schema(
     diagnostics: list[Diagnostic] = []
     if is_pandas(sample) or is_polars(sample):
         reader = _pandas_column if is_pandas(sample) else _polars_column
+        names = list(sample.columns)
+        duplicates = sorted({str(n) for n in names if names.count(n) > 1})
+        if duplicates:  # sample[name] would return a DataFrame, not a column
+            return None, [_error(f"duplicate column names {duplicates}", "rename them")]
         columns: list[ColumnSchema] = []
         for name in sample.columns:
             if not isinstance(name, str) or not name:
@@ -163,7 +167,7 @@ def _array_column(values: np.ndarray[Any, Any], float_dtype: DType) -> Column:
     if kind == "f":
         return float_dtype, True, None
     if kind in "iu":
-        return DType.INT64, False, None
+        return DType.INT64, False, _int64_problem(values)
     if kind == "b":
         return DType.BOOL, False, None
     if kind in "UT":
@@ -173,12 +177,24 @@ def _array_column(values: np.ndarray[Any, Any], float_dtype: DType) -> Column:
     return DType.FLOAT64, True, f"unsupported dtype {values.dtype}"
 
 
+def _int64_problem(values: Any) -> str | None:
+    """Integer values beyond int64 (e.g. large uint64) cannot become an int64 column."""
+    info = np.iinfo(np.int64)
+    if len(values) and (int(values.max()) > info.max or int(values.min()) < info.min):
+        return f"integer values outside [{info.min}, {info.max}] do not fit int64"
+    return None
+
+
 def _is_null(v: object) -> bool:
-    return v is None or type(v).__name__ == "NAType" or (isinstance(v, float) and math.isnan(v))
+    if v is None or type(v).__name__ == "NAType":
+        return True
+    return isinstance(v, float | np.floating) and math.isnan(v)
 
 
 def _object_column(values: Any, float_dtype: DType) -> Column:
     present = [v for v in values if not _is_null(v)]
+    if not present:
+        return DType.STRING, True, "cannot infer a dtype from an all-null or empty object column"
     if all(isinstance(v, str) for v in present):
         return DType.STRING, True, None
     if all(isinstance(v, int | float | np.integer | np.floating) for v in present) and not any(
@@ -209,7 +225,9 @@ def _pandas_column(series: Any, float_dtype: DType) -> Column:
         return (float_dtype, True, None) if has_nulls else (DType.BOOL, False, None)
     kind = getattr(dtype, "kind", "O")
     if kind in "iu":
-        return (float_dtype, True, None) if has_nulls else (DType.INT64, False, None)
+        if has_nulls:
+            return float_dtype, True, None
+        return DType.INT64, False, _int64_problem(series.to_numpy())
     if kind == "f":
         return float_dtype, True, None
     if kind == "b":
@@ -226,7 +244,9 @@ def _polars_column(series: Any, float_dtype: DType) -> Column:
     if name in ("Float32", "Float64"):
         return float_dtype, True, None
     if name.startswith(("Int", "UInt")):
-        return (float_dtype, True, None) if has_nulls else (DType.INT64, False, None)
+        if has_nulls:
+            return float_dtype, True, None
+        return DType.INT64, False, _int64_problem(series.to_numpy())
     if name == "Boolean":
         return (float_dtype, True, None) if has_nulls else (DType.BOOL, False, None)
     if name in ("String", "Utf8", "Categorical", "Enum"):

@@ -170,7 +170,17 @@ def _wire_outputs(
                 )
                 return OutputSchema((TRANSFORMED,), ctx.ftype, (BATCH, 1)), None, False, ()
             if out.width == 0:
-                raise AssertionError("transform produced no columns")
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        DiagnosticCode.SCHEMA_ERROR,
+                        Severity.ERROR,
+                        "transform output has no columns (every column was dropped)",
+                        Provenance((), "outputs"),
+                        "keep at least one output column, or export only the steps that "
+                        "produce columns",
+                    )
+                )
+                return OutputSchema((TRANSFORMED,), ctx.ftype, (BATCH, 1)), None, False, ()
             g.output(TRANSFORMED, ctx.matrix(out))
             names = tuple(n or f"f{i}" for i, n in enumerate(out.names))
             return OutputSchema(names, ctx.ftype, (BATCH, out.width)), None, False, out.discrete

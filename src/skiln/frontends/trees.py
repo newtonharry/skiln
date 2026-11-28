@@ -232,6 +232,11 @@ def _gradient_boosting(est: Any, x: Value, ctx: Context) -> Head:
             f"GradientBoosting init={type(init).__name__} depends on X",
             "use the default init (a constant prior) or init='zero'",
         )
+    if getattr(init, "strategy", None) == "stratified":
+        raise Unsupported(
+            "GradientBoosting init=DummyClassifier(strategy='stratified') is random",
+            "use the default init (a constant prior) or init='zero'",
+        )
     probe = np.zeros((1, int(est.n_features_in_)), dtype=np.float32)
     baseline = np.asarray(est._raw_predict_init(probe), dtype=np.float64)[0]  # constant prior
     stages = est.estimators_  # (n_stages, K) DecisionTreeRegressor
