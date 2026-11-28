@@ -89,11 +89,20 @@ class Built:
     details: dict[str, Any] = field(default_factory=dict)
 
 
-def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precision) -> Built:
+def build(
+    pipeline: Any,
+    sample: Any,
+    *,
+    target: TargetTier,
+    precision: Precision,
+    sparse_input: bool = False,
+) -> Built:
     """Compile without parity verification; never raises for portability issues.
 
     ``model`` is ``None`` when any diagnostic is an error. The verifier's step bisector
-    uses this to recompile pipeline prefixes.
+    uses this to recompile pipeline prefixes. ``sparse_input``: scikit-learn feeds the
+    pipeline a SciPy sparse matrix that ``sample`` is the dense copy of (a split-auto
+    handoff).
     """
     diagnostics: list[Diagnostic] = []
 
@@ -109,7 +118,7 @@ def build(pipeline: Any, sample: Any, *, target: TargetTier, precision: Precisio
     ctx = Context(graph, ftype, diagnostics, target=target, polars_input=is_polars(sample))
     if target == "onnx-boundary" and schema.kind == "dataframe":
         ctx.boundary = BoundaryBuilder(graph)
-    frame = _schema_inputs(graph, schema, ctx, sample)
+    frame = replace(_schema_inputs(graph, schema, ctx, sample), sparse=sparse_input)
     try:
         out = compile_step(pipeline, frame, ctx)
     except AlreadyReported:

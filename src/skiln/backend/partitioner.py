@@ -142,7 +142,13 @@ def compile_split(
                 )
             handoff = raw.toarray() if hasattr(raw, "toarray") else raw
             suffix = _rewrap(pipeline, inner[k:])
-        built = build(suffix, handoff, target=SUFFIX_TARGET, precision=precision)
+        built = build(
+            suffix,
+            handoff,
+            target=SUFFIX_TARGET,
+            precision=precision,
+            sparse_input=hasattr(raw, "toarray"),
+        )
         if built.model is not None:
             chosen = (k, built, handoff, _handoff_kind(raw))
             break

@@ -1,7 +1,7 @@
 # Quickstart
 
-This walkthrough compiles six pipelines, from a plain scikit-learn model to one with a
-Python UDF in it, and then serves the result with nothing but `onnxruntime` and `numpy`.
+This guide walks through six examples, from a plain scikit-learn model to one with
+a Python UDF in it, and then serves the result with nothing but `onnxruntime` and `numpy`.
 Every snippet runs as written, top to bottom, in one Python session (the CLI section
 runs in a shell in the same directory).
 

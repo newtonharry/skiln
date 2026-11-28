@@ -245,6 +245,16 @@ def _ms(x: float) -> str:
     return f"{x:.3f}" if x < 1 else f"{x:.2f}" if x < 100 else f"{x:.0f}"
 
 
+def _worst_err(row: Row) -> float:
+    """Max abs error over the row's labels/values and (classifiers) probabilities."""
+    assert row.prediction is not None
+    return max(
+        row.prediction[k]["max_abs_err"]
+        for k in ("predict", "predict_proba")
+        if k in row.prediction
+    )
+
+
 def _speedups(rows: list[Row], key: str) -> list[float]:
     return [r.latency[key]["speedup"] for r in rows if r.latency]
 
@@ -252,7 +262,7 @@ def _speedups(rows: list[Row], key: str) -> list[float]:
 def markdown(rows: list[Row], env: dict[str, Any], command: str) -> str:
     batch = env["timing"]["batch"]
     passed = [r for r in rows if r.status == "pass"]
-    worst = max((r.prediction["predict"]["max_abs_err"] for r in passed if r.prediction), default=0)
+    worst = max((_worst_err(r) for r in passed if r.prediction), default=0)
     s1, sb = _speedups(passed, "n1"), _speedups(passed, f"n{batch}")
     pkgs = env["packages"]
     out = [
@@ -270,7 +280,7 @@ def markdown(rows: list[Row], env: dict[str, Any], command: str) -> str:
         "",
         f"- **{len(passed)}/{len(rows)}** pipelines pass: fail-closed walls, preprocessing and "
         "prediction parity (atol = rtol = 1e-5), and skiln's adversarial verification.",
-        f"- Worst prediction error across all pipelines: max abs {worst:.1e}.",
+        f"- Worst prediction or probability error across all pipelines: max abs {worst:.1e}.",
         f"- Median speedup of the warm ONNX Runtime bundle over the source pipeline: "
         f"**{statistics.median(s1):.1f}x** at `N = 1`, **{statistics.median(sb):.1f}x** at "
         f"`N = {batch}`."
@@ -350,7 +360,7 @@ def markdown(rows: list[Row], env: dict[str, Any], command: str) -> str:
 # --------------------------------------------------------------------------- CLI
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pool", choices=["1", "2", "3", "4", "all"], default="all")
     parser.add_argument("--repeats", type=int, default=50, help="timed calls per measurement")
@@ -358,6 +368,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch", type=int, default=256, help="batch size (besides N = 1)")
     parser.add_argument("--output", type=Path, help="Markdown file (default: stdout)")
     parser.add_argument("--json", type=Path, help="also write strict JSON here")
+    return parser
+
+
+def command(args: argparse.Namespace) -> str:
+    """The regeneration command printed in the Markdown: the benchmark options that differ
+    from the defaults and ``--output`` relative to the repository (when inside it). Never
+    ``--json`` or a host path: the Markdown is committed."""
+    defaults = _parser().parse_args([])
+    parts = ["uv run python benchmarks/ood_scorecard.py"]
+    for opt in ("pool", "repeats", "warmup", "batch"):
+        if getattr(args, opt) != getattr(defaults, opt):
+            parts += [f"--{opt}", str(getattr(args, opt))]
+    if args.output is not None and args.output.resolve().is_relative_to(ROOT):
+        parts += ["--output", args.output.resolve().relative_to(ROOT).as_posix()]
+    return " ".join(parts)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
     args = parser.parse_args(argv)
     if args.repeats < 1 or args.warmup < 0 or args.batch < 2:
         parser.error("need --repeats >= 1, --warmup >= 0 and --batch >= 2")
@@ -374,9 +403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     score(pool, name, build, args.batch, args.repeats, args.warmup, Path(tmp))
                 )
 
-    argv = sys.argv[1:] if argv is None else list(argv)
-    command = " ".join(["uv run python benchmarks/ood_scorecard.py", *argv])
-    text = markdown(rows, env, command)
+    text = markdown(rows, env, command(args))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
@@ -384,6 +411,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(text)
     if args.json:
         payload = {"environment": env, "pipelines": [asdict(r) for r in rows]}
+        args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", "utf-8")
     failed = [r for r in rows if r.status != "pass"]
     for r in failed:

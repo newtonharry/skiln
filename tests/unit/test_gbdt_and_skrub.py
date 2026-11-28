@@ -13,9 +13,10 @@ import polars as pl
 import pytest
 import skrub
 import xgboost as xgb
-from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier
+from sklearn.pipeline import FeatureUnion, make_pipeline
+from sklearn.preprocessing import KBinsDiscretizer, MaxAbsScaler, OneHotEncoder, StandardScaler
 
 import skiln
 from skiln.ir.diagnostics import DiagnosticCode
@@ -430,3 +431,121 @@ def test_apply_to_cols_descends_into_its_transformer() -> None:
         HistGradientBoostingRegressor(max_iter=20),
     ).fit(df, y)
     exports(pipe, df)
+
+
+# --------------------------------------------------------------------------- sparse input
+
+
+def _categorical(n: int = 400) -> tuple[pd.DataFrame, np.ndarray]:
+    rng = np.random.default_rng(3)
+    df = pd.DataFrame({"c": rng.choice(list("abcdefgh"), n), "x": rng.normal(size=n)})
+    y = (df["c"].isin(list("abc")) ^ (df["x"] > 0)).to_numpy().astype(int)
+    return df, y
+
+
+def _default_column_transformer() -> ColumnTransformer:
+    """A default OneHotEncoder next to one numeric column: ``sparse_output_`` is True."""
+    return ColumnTransformer(
+        [("cat", OneHotEncoder(handle_unknown="ignore"), ["c"]), ("num", "passthrough", ["x"])]
+    )
+
+
+def _assert_sparse_xgboost_rejected(pipe: Any, sample: Any) -> None:
+    """XGBoost reads absent sparse entries as missing: SKL001 at compile time, before (and
+    without) verification, naming the dense settings."""
+    for verify in ("none", "adversarial"):
+        report = skiln.check(pipe, sample, verify=verify)
+        assert [e.code for e in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+        assert "sparse matrix" in report.errors[0].message
+        assert report.errors[0].fix_hint is not None
+        assert "sparse_threshold=0" in report.errors[0].fix_hint
+    with pytest.raises(skiln.PortabilityError, match="SKL001"):
+        skiln.export(pipe, sample, verify="none")
+
+
+@pytest.mark.parametrize("model", [xgb.XGBClassifier, xgb.XGBRegressor])
+def test_xgboost_after_sparse_column_transformer_fails_closed(model: Any) -> None:
+    df, y = _categorical()
+    pipe = make_pipeline(_default_column_transformer(), model(n_estimators=10)).fit(df, y)
+    assert pipe[0].sparse_output_
+    assert not np.allclose(  # what a dense graph would get wrong
+        pipe[-1].predict(pipe[0].transform(df)), pipe[-1].predict(pipe[0].transform(df).toarray())
+    )
+    _assert_sparse_xgboost_rejected(pipe, df)
+    assert skiln.check(pipe, df, target="split-auto").errors[0].code is (
+        DiagnosticCode.SPLIT_PARTITION  # the sparse handoff reaches XGBoost either way
+    )
+
+
+def _numeric(n: int = 300) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(n, 3))
+    return x, x[:, 0] - 0.5 * x[:, 1] ** 2
+
+
+SPARSE_INTO_XGBOOST: dict[str, Callable[[], tuple[Any, Any]]] = {
+    "onehot_sparse_output": lambda: (
+        make_pipeline(OneHotEncoder(sparse_output=True), xgb.XGBClassifier(n_estimators=5)),
+        _categorical()[0][["c"]],
+    ),
+    "kbins_onehot": lambda: (
+        make_pipeline(KBinsDiscretizer(n_bins=4, encode="onehot"), xgb.XGBRegressor()),
+        _numeric()[0],
+    ),
+    "feature_union_sparse_branch": lambda: (
+        make_pipeline(
+            FeatureUnion(
+                [("bins", KBinsDiscretizer(n_bins=4, encode="onehot")), ("raw", StandardScaler())]
+            ),
+            xgb.XGBRegressor(n_estimators=5),
+        ),
+        _numeric()[0],
+    ),
+    "onehot_then_max_abs_scaler": lambda: (
+        make_pipeline(
+            OneHotEncoder(sparse_output=True), MaxAbsScaler(), xgb.XGBRegressor(n_estimators=5)
+        ),
+        _categorical()[0][["c"]],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(SPARSE_INTO_XGBOOST))
+def test_sparse_preprocessing_into_xgboost_fails_closed(case: str) -> None:
+    pipe, sample = SPARSE_INTO_XGBOOST[case]()
+    y = _categorical()[1] if isinstance(sample, pd.DataFrame) else _numeric()[1]
+    pipe.fit(sample, y)
+    _assert_sparse_xgboost_rejected(pipe, sample)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        lambda: lgb.LGBMClassifier(n_estimators=20, verbose=-1),
+        lambda: RandomForestClassifier(n_estimators=10, max_depth=5, random_state=0),
+    ],
+    ids=["lightgbm", "random_forest"],
+)
+def test_lightgbm_and_sklearn_trees_read_sparse_zeros_as_zeros(model: Any) -> None:
+    df, y = _categorical()
+    pipe = make_pipeline(
+        ColumnTransformer(
+            [("cat", OneHotEncoder(sparse_output=True, handle_unknown="ignore"), ["c"])],
+            remainder="passthrough",
+        ),
+        model(),
+    ).fit(df, y)
+    assert pipe[0].sparse_output_
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # feature-name and unknown-category warnings
+        exports(pipe, df)
+
+
+def test_dense_column_transformer_into_xgboost_exports() -> None:
+    df, y = _categorical()
+    ct = _default_column_transformer().set_params(sparse_threshold=0)
+    pipe = make_pipeline(ct, xgb.XGBClassifier(n_estimators=10)).fit(df, y)
+    assert not pipe[0].sparse_output_
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        exports(pipe, df, xgboost=True)

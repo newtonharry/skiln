@@ -30,7 +30,8 @@ XGBoost and LightGBM are read directly from the fitted booster (never through Tr
   stopping keeps the trees up to ``best_iteration``. Multi-quantile ``reg:quantileerror``
   predictions are sorted per row, as XGBoost sorts them (no quantile crossing). Native
   categorical splits, ``dart`` / ``gblinear`` boosters (and ``gbtree`` with dart dropout
-  parameters), multi-output trees and a non-NaN ``missing`` are rejected.
+  parameters), multi-output trees, a non-NaN ``missing`` and sparse input (XGBoost reads
+  an absent entry as missing, the graph sees 0.0) are rejected.
 - **LightGBM** (``dump_model()`` with the exact thresholds of ``model_to_string()``):
   ``x <= t`` (``BRANCH_LEQ``) on float64 X with float64 thresholds. LightGBM reads
   ``|x| <= 1e-35`` as 0.0, so thresholds within ``1e-35`` of zero move to just past it.
@@ -421,6 +422,15 @@ def xgb_model(est: Any) -> dict[str, Any]:
 
 def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
     g = ctx.graph
+    if frame.sparse:
+        raise Unsupported(
+            "XGBoost receives a SciPy sparse matrix here and reads every absent entry as "
+            "missing, not 0.0; the ONNX graph is dense and cannot reproduce that",
+            "make the preprocessing output dense and refit: ColumnTransformer("
+            "sparse_threshold=0), OneHotEncoder(sparse_output=False), SplineTransformer("
+            "sparse_output=False) or KBinsDiscretizer(encode='onehot-dense') "
+            "(target='split-auto' does not help: XGBoost itself must see dense input)",
+        )
     missing = est.missing
     if missing is not None and not (isinstance(missing, float | np.floating) and np.isnan(missing)):
         raise Unsupported(

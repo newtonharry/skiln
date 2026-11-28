@@ -234,14 +234,16 @@ def test_openml(name: str) -> None:
 
 def test_xgboost_on_sparse_column_transformer_output_fails_closed() -> None:
     """A sparse ColumnTransformer output drops every 0.0, and XGBoost reads absent entries as
-    missing; the compiled graph sees dense zeros. Parity verification refuses the export
-    (SKL007) instead of shipping a model that disagrees on most rows."""
+    missing; a dense graph cannot reproduce that. The compiler refuses it (SKL001, naming
+    ``sparse_threshold=0``) before any verification, so ``verify="none"`` cannot ship it."""
     case = adult(sparse_threshold=0.3)
     assert case.pipe.named_steps["pre"].sparse_output_
-    report = skiln.check(case.pipe, case.probe, target="onnx-strict")
-    assert [e.code for e in report.errors] == [DiagnosticCode.PARITY_FAILURE]
-    with pytest.raises(skiln.PortabilityError, match="SKL007"):
-        skiln.export(case.pipe, case.probe)
+    for verify in ("none", "adversarial"):
+        report = skiln.check(case.pipe, case.probe, target="onnx-strict", verify=verify)
+        assert [e.code for e in report.errors] == [DiagnosticCode.UNSUPPORTED_ESTIMATOR]
+        assert "sparse_threshold=0" in (report.errors[0].fix_hint or "")
+    with pytest.raises(skiln.PortabilityError, match="SKL001"):
+        skiln.export(case.pipe, case.probe, verify="none")
 
 
 # --------------------------------------------------------------------------- 2. deep ensembles

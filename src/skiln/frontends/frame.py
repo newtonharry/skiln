@@ -109,6 +109,9 @@ class Block:
 @dataclass(frozen=True)
 class Frame:
     blocks: tuple[Block, ...]
+    sparse: bool = False
+    """scikit-learn hands these values on as a SciPy sparse matrix (the graph is always
+    dense). Most models read absent entries as 0.0; XGBoost reads them as missing."""
 
     @property
     def width(self) -> int:
@@ -132,7 +135,8 @@ class Frame:
 
     @staticmethod
     def concat(frames: Sequence[Frame]) -> Frame:
-        return Frame(tuple(b for f in frames for b in f.blocks))
+        """Side by side; sparse if any part is (scikit-learn's ``hstack``)."""
+        return Frame(tuple(b for f in frames for b in f.blocks), any(f.sparse for f in frames))
 
 
 @dataclass
@@ -194,7 +198,7 @@ class Context:
                 )
             )
             start = stop
-        return Frame(tuple(out))
+        return Frame(tuple(out), frame.sparse)
 
     def columns(self, frame: Frame) -> list[tuple[Value, DType]]:
         """Each column of ``frame`` as an ``[N, 1]`` value."""

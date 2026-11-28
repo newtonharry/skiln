@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -48,41 +49,70 @@ def compile_step(est: Any, frame: Frame, ctx: Context, name: str | None = None) 
     ctx.path = path
     try:
         with ctx.graph.scope(Provenance(path, cls)):
-            if _is_sklearn(est):
-                _check_fitted(est)
-            if cls in _CONTAINERS and _is_sklearn(est):
-                return _CONTAINERS[cls](est, frame, ctx)
-            if cls in _TRANSFORMERS and _is_sklearn(est):
-                return _TRANSFORMERS[cls](est, frame, ctx)
-            if cls in _ESTIMATORS and _is_sklearn(est):
-                return _ESTIMATORS[cls](est, frame, ctx)
-            if cls in TREE_MODELS and _is_sklearn(est):
-                return compile_tree_model(est, frame, ctx)
-            if is_gbdt(est):
-                return compile_gbdt(est, frame, ctx)
-            if is_skrub(est):
-                return compile_skrub(est, frame, ctx)
-            if is_polars_candidate(est) and not _is_sklearn(est):
-                if ctx.polars_input:
-                    return compile_polars_step(est, frame, ctx)
-                raise Unsupported(
-                    f"custom step {type(est).__module__}.{cls} receives "
-                    "pandas/NumPy data; skiln only compiles custom steps written with "
-                    "Polars expressions",
-                    "rewrite the step with Polars expressions (df.with_columns(...)) and "
-                    "pass a Polars DataFrame sample, replace it with supported scikit-learn "
-                    "steps, or use target='split-auto' to run it outside the graph",
-                )
-            raise Unsupported(
-                f"{type(est).__module__}.{cls} is not supported",
-                "replace it with a supported scikit-learn step (see the skiln README)",
-            )
+            out = _dispatch(est, frame, ctx, cls)
     except Unsupported as exc:
         if exc.provenance is None:
             exc.provenance = Provenance(path, cls)
         raise
     finally:
         ctx.path = outer
+    if isinstance(out, Frame) and not (cls in _CONTAINERS and _is_sklearn(est)):
+        out = replace(out, sparse=_sparse_output(est, frame.sparse))
+    return out
+
+
+def _dispatch(est: Any, frame: Frame, ctx: Context, cls: str) -> Frame | Head:
+    if _is_sklearn(est):
+        _check_fitted(est)
+    if cls in _CONTAINERS and _is_sklearn(est):
+        return _CONTAINERS[cls](est, frame, ctx)
+    if cls in _TRANSFORMERS and _is_sklearn(est):
+        return _TRANSFORMERS[cls](est, frame, ctx)
+    if cls in _ESTIMATORS and _is_sklearn(est):
+        return _ESTIMATORS[cls](est, frame, ctx)
+    if cls in TREE_MODELS and _is_sklearn(est):
+        return compile_tree_model(est, frame, ctx)
+    if is_gbdt(est):
+        return compile_gbdt(est, frame, ctx)
+    if is_skrub(est):
+        return compile_skrub(est, frame, ctx)
+    if is_polars_candidate(est) and not _is_sklearn(est):
+        if ctx.polars_input:
+            return compile_polars_step(est, frame, ctx)
+        raise Unsupported(
+            f"custom step {type(est).__module__}.{cls} receives "
+            "pandas/NumPy data; skiln only compiles custom steps written with "
+            "Polars expressions",
+            "rewrite the step with Polars expressions (df.with_columns(...)) and "
+            "pass a Polars DataFrame sample, replace it with supported scikit-learn "
+            "steps, or use target='split-auto' to run it outside the graph",
+        )
+    raise Unsupported(
+        f"{type(est).__module__}.{cls} is not supported",
+        "replace it with a supported scikit-learn step (see the skiln README)",
+    )
+
+
+_SPARSE_PRESERVING = frozenset(
+    {"StandardScaler", "RobustScaler", "MaxAbsScaler", "Normalizer", "Binarizer",
+     "SimpleImputer", "PolynomialFeatures", "FunctionTransformer"}
+)  # fmt: skip
+"""Return a sparse matrix exactly when given one (the others reject sparse input or
+return dense arrays; checked against scikit-learn 1.9 on CSR input)."""
+
+
+def _sparse_output(est: Any, sparse_in: bool) -> bool:
+    """Whether scikit-learn's ``est.transform`` returns a SciPy sparse matrix."""
+    if not _is_sklearn(est):  # Polars steps and skrub return DataFrames
+        return False
+    cls = type(est).__name__
+    if cls in ("OneHotEncoder", "SplineTransformer"):
+        return bool(est.sparse_output)
+    if cls == "KBinsDiscretizer":
+        return bool(est.encode == "onehot")
+    if cls == "MissingIndicator":
+        return sparse_in if est.sparse == "auto" else bool(est.sparse)
+    return sparse_in and cls in _SPARSE_PRESERVING
 
 
 def compile_transform(est: Any, frame: Frame, ctx: Context, name: str | None = None) -> Frame:
@@ -184,7 +214,9 @@ def _column_transformer(est: Any, frame: Frame, ctx: Context) -> Frame:
         indices = list(est._transformer_to_input_indices.get(name, []))
         if not (isinstance(trans, str) and trans == "drop") and indices:
             branches.append((name, trans, ctx.select(frame, indices)))
-    return _branches(branches, est.transformer_weights, ctx)
+    out = _branches(branches, est.transformer_weights, ctx)
+    # density vs sparse_threshold; unset when every transformer drops (dense, no columns)
+    return replace(out, sparse=bool(getattr(est, "sparse_output_", False)))
 
 
 def _feature_union(est: Any, frame: Frame, ctx: Context) -> Frame:
@@ -219,7 +251,7 @@ def _weighted(frame: Frame, weight: float | None, ctx: Context) -> Frame:
     if weight is None or frame.width == 0:
         return frame
     value = ctx.graph.op("Mul", ctx.matrix(frame), ctx.graph.scalar(float(weight), ctx.ftype))
-    return ctx.block(value, frame.names, False)
+    return replace(ctx.block(value, frame.names, False), sparse=frame.sparse)
 
 
 def _transformed_target(est: Any, frame: Frame, ctx: Context) -> Head:

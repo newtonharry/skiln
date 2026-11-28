@@ -252,10 +252,10 @@ pipeline (sample, `N = 1`, fuzzed rows and odd batches).
 
 ```console
 skiln check   MODEL --sample SAMPLE [--target T] [--precision P] [--verify V]
-              [--atol A] [--rtol R] [--json]
+              [--atol A] [--rtol R] [--frame {pandas,polars}] [--json]
 skiln export  MODEL --sample SAMPLE -o OUT_DIR [same options]
 skiln verify  BUNDLE [--model MODEL --sample SAMPLE] [--runner EXE] [--atol A]
-              [--rtol R] [--json]
+              [--rtol R] [--frame {pandas,polars}] [--json]
 skiln inspect BUNDLE [--json]
 ```
 
@@ -296,12 +296,17 @@ must match exactly, numbers within `--atol` / `--rtol`.
   with exponents beyond +-307 can be 1-2 ulp off Polars' correctly rounded parse.
   `strptime` reads non-ASCII whitespace before a date field as invalid (Polars skips it).
   `round(decimals > 0)` is rejected.
-- **XGBoost after a sparse matrix.** A `ColumnTransformer` whose output is sparse
-  (`sparse_output_` is True, e.g. a default `OneHotEncoder` next to a few numeric
-  columns) stores no 0.0 entries, and XGBoost reads absent entries as missing. The graph
-  sees dense zeros, so parity verification refuses the export (`SKL007`); set
-  `sparse_threshold=0` on the `ColumnTransformer` (or `sparse_output=False` on the
-  encoder). LightGBM and scikit-learn trees read sparse zeros as zeros and are unaffected.
+- **XGBoost after a sparse matrix.** A sparse matrix stores no 0.0 entries, and XGBoost
+  reads absent entries as missing; the ONNX graph is dense and cannot reproduce that.
+  skiln tracks which steps hand on a SciPy sparse matrix in scikit-learn (a
+  `ColumnTransformer` with `sparse_output_` True, e.g. a default `OneHotEncoder` next to a
+  few numeric columns; `OneHotEncoder` / `SplineTransformer` with `sparse_output=True`;
+  `KBinsDiscretizer(encode="onehot")`; a `FeatureUnion` with a sparse branch; scalers and
+  imputers that keep sparse input sparse; a sparse split-auto handoff) and rejects
+  XGBoost on such input at compile time (`SKL001`), with any `verify` mode. Set
+  `sparse_threshold=0` on the `ColumnTransformer`, `sparse_output=False` on the encoder or
+  `encode="onehot-dense"` on `KBinsDiscretizer`, and refit. LightGBM and scikit-learn
+  trees read sparse zeros as zeros and are unaffected.
 - **`handle_unknown="error"`.** scikit-learn raises on unknown categories; the graph
   encodes them as all zeros (`OneHotEncoder`) or `NaN` (`OrdinalEncoder`) and `check`
   warns.

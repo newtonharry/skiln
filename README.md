@@ -132,8 +132,10 @@ full list, with every Polars expression and its rules, is in
   (`SKL007`); round the feature before the model.
 - ONNX Runtime has no float64 `Erf`; it runs in float32 and `check` warns (`SKL006`).
 - In Polars float inputs, NaN and null are both read as null.
-- XGBoost after a sparse `ColumnTransformer` output reads absent entries (zeros) as
-  missing; verification refuses the export (`SKL007`). Set `sparse_threshold=0`.
+- XGBoost reads absent entries of a sparse matrix (zeros) as missing, so XGBoost after
+  sparse preprocessing is rejected at compile time (`SKL001`), even with
+  `verify="none"`. Set `sparse_threshold=0` on the `ColumnTransformer` (or
+  `sparse_output=False` on the encoder) and refit.
 - `None`, `NaN` and `pd.NA` in a string column are one missing value.
 
 Details and the rest are in [`docs/reference.md`](docs/reference.md#known-limitations).
