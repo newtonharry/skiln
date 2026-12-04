@@ -174,6 +174,23 @@ def test_xgboost_rejections() -> None:
     assert "binary:hinge" in skiln.check(hinge, X[:50]).errors[0].message
 
 
+def test_xgboost_config_without_dart_train_param(monkeypatch: pytest.MonkeyPatch) -> None:
+    """XGBoost 3.2.x omits dart_train_param from plain gbtree configs."""
+    import json
+
+    est = xgb.XGBRegressor(n_estimators=5, max_depth=2, random_state=0).fit(X, SIGNAL)
+    bst = est.get_booster()
+    orig_save_config = bst.save_config
+
+    def _save_config_without_dart() -> str:
+        cfg = json.loads(orig_save_config())
+        cfg["learner"]["gradient_booster"].pop("dart_train_param", None)
+        return json.dumps(cfg)
+
+    monkeypatch.setattr(bst, "save_config", _save_config_without_dart)
+    exports(est, X[:50], xgboost=True)
+
+
 LGBM_CASES: dict[str, tuple[Callable[[], Any], np.ndarray]] = {
     "regression": (lambda: lgb.LGBMRegressor(n_estimators=25, verbose=-1), SIGNAL),
     "regression_l1": (

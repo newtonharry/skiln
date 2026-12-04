@@ -437,7 +437,9 @@ def xgb_model(est: Any) -> dict[str, Any]:
             "use booster='gbtree' (dart scales trees at prediction time, gblinear has none)",
         )
     # XGBoost 3.x also runs dart as booster="gbtree" plus dropout parameters
-    dart = json.loads(bst.save_config())["learner"]["gradient_booster"]["dart_train_param"]
+    dart = (
+        json.loads(bst.save_config())["learner"]["gradient_booster"].get("dart_train_param") or {}
+    )
     dropout = {k: float(dart[k]) for k in ("rate_drop", "skip_drop", "one_drop") if k in dart}
     if any(dropout.values()):
         set_ = ", ".join(f"{k}={v:g}" for k, v in dropout.items() if v)
