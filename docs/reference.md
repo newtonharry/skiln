@@ -97,6 +97,10 @@ At serving, datetime64 arrays, `datetime`/`date`/`Timestamp` objects (timezone-a
 values are converted to UTC) and Polars/pandas datetime columns are accepted; bare
 integers are not.
 
+A string input feeding XGBoost's native categorical splits keeps dtype `string`, and
+`metadata.categorical_columns` lists the categories the booster was fitted on; any other
+non-null label raises `InputValidationError`, as XGBoost itself raises.
+
 ## Supported scikit-learn steps
 
 | Kind | Steps |
@@ -104,7 +108,7 @@ integers are not.
 | Containers | `Pipeline` (incl. `"passthrough"`/`None`), `ColumnTransformer` (every column selector, `drop`, `passthrough`, `remainder`, `transformer_weights`), `FeatureUnion`, `TransformedTargetRegressor` |
 | Imputation | `SimpleImputer` (numeric and string, all strategies, `add_indicator`), `MissingIndicator` |
 | Scaling | `StandardScaler`, `MinMaxScaler` (incl. `clip`), `RobustScaler`, `MaxAbsScaler`, `Normalizer`, `Binarizer`, `PowerTransformer` |
-| Encoding | `OneHotEncoder`, `OrdinalEncoder` (unknown and infrequent categories, `drop`, missing categories), `KBinsDiscretizer` |
+| Encoding | `OneHotEncoder`, `OrdinalEncoder` (unknown and infrequent categories, `drop`, missing categories), `TargetEncoder` (continuous and binary targets; its `transform`, not the cross-fitted `fit_transform`), `KBinsDiscretizer` |
 | Features | `PolynomialFeatures`, `SplineTransformer` (all extrapolations), `FunctionTransformer` with a NumPy function (`np.log1p`, `np.sin`, `np.clip`, ...) |
 | Linear | `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `SGDRegressor`, `LogisticRegression`, `SGDClassifier` |
 | Trees | `DecisionTree*`, `RandomForest*`, `ExtraTrees*`, `GradientBoosting*`, `HistGradientBoosting*` (numeric splits), all as one `ai.onnx.ml:5` `TreeEnsemble` with float64 thresholds |
@@ -155,9 +159,20 @@ Rejected, with the plan node, the output column and a fix hint:
 `quantile`, `poisson`, `gamma`, `tweedie`, `binary`, `multiclass`, and `rf` boosting) are
 read directly from the booster into one `TreeEnsemble`: XGBoost compares `x < t` in
 float32, LightGBM `x <= t` in float64 with each feature's `missing_type`
-(`zero_as_missing` included). Native categorical splits, `dart` (or `gbtree` with
-`rate_drop`/`skip_drop`/`one_drop`), `gblinear`, linear trees
-and other objectives are rejected.
+(`zero_as_missing` included). `dart` (or `gbtree` with
+`rate_drop`/`skip_drop`/`one_drop`), `gblinear`, linear trees, LightGBM categorical
+splits and other objectives are rejected.
+
+XGBoost native categorical splits (`enable_categorical=True`, one-hot and partition
+splits) become `BRANCH_MEMBER` nodes. A pandas `Categorical` or Polars `Enum` column of
+strings must reach the model unchanged (XGBoost >= 3.0 stores its vocabulary): the graph
+recodes it through the booster's fitted categories. XGBoost raises on a label it was not
+fitted on, so the bundle records those categories (`metadata.categorical_columns`) and
+the serving runtime raises `InputValidationError` on any other label. Integer codes
+(`feature_types=["c", ...]`, e.g. after an `OrdinalEncoder`) are read as XGBoost reads
+them: category `int(float32(v))` for `0 <= v < 2**24`, no category (left) for any other
+non-NaN value, `default_left` for NaN. Numeric category labels (a pandas `Categorical`
+of numbers, which XGBoost recodes by label) are rejected.
 
 `skrub.TableVectorizer` compiles column by column from its fitted chains
 (`CleanNullStrings`, `DropUninformative`, `ToStr`, `ToFloat`, `OneHotEncoder`,

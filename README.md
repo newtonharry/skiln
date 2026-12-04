@@ -105,9 +105,9 @@ uv run python benchmarks/ood_scorecard.py --output docs/scorecard.md
 | Library | Supported |
 | --- | --- |
 | scikit-learn containers | `Pipeline`, `ColumnTransformer`, `FeatureUnion`, `TransformedTargetRegressor` |
-| scikit-learn preprocessing | `SimpleImputer`, `MissingIndicator`, `StandardScaler`, `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `Normalizer`, `Binarizer`, `PowerTransformer`, `OneHotEncoder`, `OrdinalEncoder` (unknown and infrequent categories), `KBinsDiscretizer`, `PolynomialFeatures`, `SplineTransformer`, `FunctionTransformer` with a NumPy function |
+| scikit-learn preprocessing | `SimpleImputer`, `MissingIndicator`, `StandardScaler`, `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `Normalizer`, `Binarizer`, `PowerTransformer`, `OneHotEncoder`, `OrdinalEncoder` (unknown and infrequent categories), `TargetEncoder` (continuous and binary targets), `KBinsDiscretizer`, `PolynomialFeatures`, `SplineTransformer`, `FunctionTransformer` with a NumPy function |
 | scikit-learn models | linear and logistic regression (`Ridge`, `Lasso`, `ElasticNet`, `SGD*`), `DecisionTree*`, `RandomForest*`, `ExtraTrees*`, `GradientBoosting*`, `HistGradientBoosting*` |
-| XGBoost | `XGBRegressor` / `XGBClassifier`: squared, absolute, pseudo-Huber, quantile, logistic, gamma, Tweedie, Poisson, binary and multiclass objectives |
+| XGBoost | `XGBRegressor` / `XGBClassifier`: squared, absolute, pseudo-Huber, quantile, logistic, gamma, Tweedie, Poisson, binary and multiclass objectives; native categorical splits (`enable_categorical=True`) on string columns or integer codes |
 | LightGBM | `LGBMRegressor` / `LGBMClassifier`: regression, L1, Huber, fair, quantile, Poisson, gamma, Tweedie, binary, multiclass, `rf` boosting |
 | skrub | `TableVectorizer` (`CleanNullStrings`, `ToFloat`, `OneHotEncoder`, `DatetimeEncoder` chains), `ApplyToCols` |
 | Polars | `select`, `with_columns`, `drop`, `rename`, left joins against static tables; arithmetic, comparisons, Kleene logic, `when/then/otherwise`, null and NaN handling, math functions, horizontal ops, naive / UTC datetime fields, `str.contains` / `starts_with` / `ends_with` / `split`, ISO `strptime`, `replace` / `replace_strict`; with `onnx-boundary`, `str.slice` / `replace` / `strip_chars` / case mapping / `len_chars`, chrono `strptime` formats, time-zone conversion |
@@ -123,8 +123,8 @@ uv run python benchmarks/ood_scorecard.py --output docs/scorecard.md
 | `SKL005` | string mutations and date / zone parsing ONNX cannot express | no standard op | `onnx-boundary` |
 | `SKL007` | the compiled model disagrees with the source | parity verification | the diagnostic names the row, columns and step |
 
-Native categorical splits, `dart`, `gblinear` and linear trees are rejected too. The
-full list, with every Polars expression and its rules, is in
+LightGBM and `HistGradientBoosting*` categorical splits, `dart`, `gblinear` and linear
+trees are rejected too. The full list, with every Polars expression and its rules, is in
 [`docs/reference.md`](docs/reference.md).
 
 ## Known limitations

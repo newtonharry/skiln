@@ -20,6 +20,9 @@ Lowerings worth knowing about:
 - ``TreeEnsemble`` ``base_values`` and ``post_transform`` become a standard ``Add`` and
   ``Sigmoid``/``Softmax`` after a ``post_transform=NONE`` ensemble (opset 5 dropped
   ``base_values``). ``PROBIT`` stays native and therefore cannot take ``base_values``.
+- ``BRANCH_MEMBER`` nodes keep their ``membership_values`` as is (the NEQ rewrite does not
+  touch them). ONNX Runtime may match a member by truncating the input to an integer, so
+  frontends feed MEMBER features whole numbers only (``trees.py``).
 """
 
 from __future__ import annotations
@@ -370,6 +373,8 @@ def _tree_ensemble(lw: _Lowering, node: IRNode) -> None:
         "leaf_targetids": spec.leaf_targetids.tolist(),
         "leaf_weights": spec.leaf_weights,
     }
+    if spec.membership_values is not None:  # validated to share the nodes_splits dtype
+        attrs["membership_values"] = spec.membership_values
     rest = spec.post_transform not in ("NONE", "PROBIT")
     has_base = spec.base_values is not None
     raw = lw.emit(

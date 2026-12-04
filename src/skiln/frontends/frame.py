@@ -155,6 +155,16 @@ class Context:
     """Polars transformations compiled so far."""
     boundary: Any = None
     """``backend.boundary.BoundaryBuilder`` with ``target="onnx-boundary"``, else None."""
+    categories: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """Raw string input columns whose values must be one of these labels (the source model
+    raises on others); the compiler writes them into the input schema."""
+
+    def require_categories(self, source: str, labels: tuple[str, ...]) -> None:
+        if self.categories.setdefault(source, labels) != labels:
+            raise Unsupported(
+                f"input column {source!r} feeds two steps with different fitted categories",
+                "fit both steps on the same categories",
+            )
 
     def warn(
         self, message: str, code: DiagnosticCode = DiagnosticCode.UNSUPPORTED_ESTIMATOR

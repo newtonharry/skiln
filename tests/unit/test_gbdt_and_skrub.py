@@ -159,13 +159,7 @@ def test_xgboost_base_margin_is_computed_for_its_link_only(
 
 
 def test_xgboost_rejections() -> None:
-    cat = pd.DataFrame(
-        {"c": pd.Categorical(RNG.choice(list("abc"), 300)), "x": RNG.normal(size=300)}
-    )
-    est = xgb.XGBRegressor(n_estimators=5, enable_categorical=True, tree_method="hist")
-    est.fit(cat, RNG.normal(size=300))
-    (error,) = skiln.check(est, cat).errors
-    assert error.code is DiagnosticCode.UNSUPPORTED_ESTIMATOR and "categorical" in error.message
+    # native categorical splits: tests/unit/test_xgboost_categorical.py
     for booster in ("dart", "gblinear"):  # the JSON model stores dart as plain gbtree
         est = xgb.XGBRegressor(booster=booster, n_estimators=5, rate_drop=0.5).fit(X, SIGNAL)
         assert booster in skiln.check(est, X[:50]).errors[0].message

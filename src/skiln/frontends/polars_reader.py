@@ -967,6 +967,12 @@ class _Reader:
     def cast(self, c: PCol, dtype: Any, *, strict: bool) -> PCol:
         g = self.g
         src, dst = kind(c.dtype), kind(dtype)
+        if not strict and _name(dtype) == "Enum" and c.dtype != dtype:
+            raise Unsupported(
+                f"non-strict cast of {c.dtype} to {dtype} is not supported",
+                "pass an Enum column as input or use replace_strict with explicit categories",
+                DiagnosticCode.UNSUPPORTED_POLARS_OP,
+            )
         same = _name(c.dtype) == _name(dtype) and (
             src not in ("datetime", "duration")
             or (

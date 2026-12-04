@@ -11,7 +11,9 @@ failing row points at one column. Probes come from two places:
 - **The fitted pipeline** (white box): every tree split threshold ``t`` (scikit-learn
   trees, XGBoost and LightGBM) as ``t +- 1e-12``, ``nextafter(t, +-inf)``, ``t`` and, for
   trees that compare float32 X (scikit-learn forests, XGBoost), the float32 values on
-  either side of ``t``; NaN on every split feature; encoder categories
+  either side of ``t``; NaN on every split feature; XGBoost categorical split categories
+  (labels, or codes with fractional, float32-rounding, negative, out-of-range and
+  infinite neighbours); encoder categories
   (including infrequent ones), ``KBinsDiscretizer`` edges, ``SplineTransformer`` knots
   and out-of-range values, ``Binarizer`` thresholds, ``MinMaxScaler`` data range and
   near-zero values for ``PowerTransformer``. Thresholds are mapped back to raw input
@@ -571,6 +573,7 @@ _WALKERS: dict[str, Callable[[Any, FeatureMap, _Harvest], FeatureMap]] = {
     "SimpleImputer": _imputer,
     "OneHotEncoder": _encoder,
     "OrdinalEncoder": _encoder,
+    "TargetEncoder": _encoder,
     "KBinsDiscretizer": _kbins,
     "SplineTransformer": _spline,
     "Binarizer": _binarizer,
@@ -631,9 +634,45 @@ def _xgb_splits(est: Any) -> list[tuple[float, int, float]]:
         hess = np.asarray(tree["sum_hessian"], dtype=np.float64)
         total = max(float(hess[0]), 1e-300)
         thresholds = np.asarray(tree["split_conditions"], dtype=np.float32).astype(np.float64)
-        for i in np.flatnonzero(left != -1):
+        numeric = np.asarray(tree.get("split_type", np.zeros(len(left))), dtype=np.int64) == 0
+        for i in np.flatnonzero((left != -1) & numeric):
             out.append((hess[i] / total, int(tree["split_indices"][i]), float(thresholds[i])))
     return out
+
+
+def _xgb_categories(est: Any, in_map: list[_Affine | None], h: _Harvest) -> None:
+    """Probes for XGBoost's native categorical splits: every split category (a label of a
+    string column, else the code with fractional, float32-rounding, negative, out-of-range
+    and infinite neighbours) and the null that takes ``default_left``."""
+    from skiln.frontends.trees import (
+        XGB_MAX_CATEGORY,
+        xgb_category_sets,
+        xgb_model,
+        xgb_vocabularies,
+    )
+
+    model = xgb_model(est)
+    codes: dict[int, set[int]] = {}
+    for tree in model["trees"]:
+        for node, cats in xgb_category_sets(tree).items():
+            codes.setdefault(int(tree["split_indices"][node]), set()).update(cats)
+    vocabularies = xgb_vocabularies(model) if codes else []
+    for feature, used in sorted(codes.items()):
+        aff = in_map[feature] if feature < len(in_map) else None
+        if aff is None:
+            continue
+        col = h.columns[aff.col]
+        if col.kind == "s":
+            vocab = vocabularies[feature] if feature < len(vocabularies) else None
+            labels = [vocab[c] for c in sorted(used) if vocab is not None and c < len(vocab)]
+            h.add([Probe(aff.col, v, "category") for v in labels] + h.nan(aff))
+            continue
+        top = max(used, default=-1)
+        values = [-1.0, -0.5, float(top + 1), float(XGB_MAX_CATEGORY)]
+        for c in sorted(used)[:8]:
+            below = float(np.nextafter(float(c), -math.inf))  # float32 rounds it up to c
+            values += [float(c), c + 0.5, below, float(np.nextafter(float(c + 1), -math.inf))]
+        h.add(h.numeric(aff, values, "category") + h.nan(aff))
 
 
 def _lgbm_splits(est: Any) -> list[tuple[float, int, float]]:
@@ -676,6 +715,8 @@ def threshold_values(t: float, float32_input: bool) -> list[float]:
 def _trees(est: Any, in_map: FeatureMap, h: _Harvest) -> None:
     if in_map is None:
         return
+    if type(est).__name__ in _XGB:
+        _xgb_categories(est, in_map, h)
     splits = tree_splits(est)
     float32_input = type(est).__name__ in _FLOAT32_TREES | _XGB
     probes: list[Probe] = []

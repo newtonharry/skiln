@@ -557,4 +557,12 @@ def _coerce_strings(arr: np.ndarray[Any, Any], col: ColumnSchema) -> np.ndarray[
         raise InputValidationError(
             f"column {col.name!r} contains skiln's reserved null token {STRING_NULL!r}"
         )
+    if col.categories is not None:
+        known = set(col.categories)
+        unseen = sorted({v for v in out[~nulls] if v not in known})
+        if unseen:
+            raise InputValidationError(
+                f"column {col.name!r} has value(s) {unseen[:5]!r} outside the categories the "
+                "model was fitted on (the source model raises on them too)"
+            )
     return out

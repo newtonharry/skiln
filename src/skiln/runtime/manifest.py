@@ -26,6 +26,7 @@ from skiln.ir.types import (
 
 __all__ = [
     "BOUNDARY_KEY",
+    "CATEGORIES_KEY",
     "DEFAULT_OPSETS",
     "MANIFEST_JSON_SCHEMA_V1",
     "SCHEMA_VERSION",
@@ -41,6 +42,8 @@ __all__ = [
 SCHEMA_VERSION = "1.0"
 TEMPORAL_KEY = "temporal_columns"
 """``metadata`` key mapping datetime input columns to ``ColumnSchema.temporal``."""
+CATEGORIES_KEY = "categorical_columns"
+"""``metadata`` key mapping string input columns to ``ColumnSchema.categories``."""
 BOUNDARY_KEY = "boundary"
 """``metadata`` key of an onnx-boundary bundle's boundary summary (``boundary.json``)."""
 SPLIT_KEY = "split"
@@ -114,10 +117,16 @@ class BundleManifest:
     # ------------------------------------------------------------------ serialization
 
     def to_dict(self) -> dict[str, Any]:
-        metadata = {k: v for k, v in self.metadata.items() if k != TEMPORAL_KEY}
-        temporal = {c.name: c.temporal for c in self.input_schema.columns if c.temporal}
+        metadata = {
+            k: v for k, v in self.metadata.items() if k not in (TEMPORAL_KEY, CATEGORIES_KEY)
+        }
+        columns = self.input_schema.columns
+        temporal = {c.name: c.temporal for c in columns if c.temporal}
         if temporal:  # schema 1.0 columns have no temporal field; metadata carries it
             metadata[TEMPORAL_KEY] = temporal
+        categories = {c.name: list(c.categories) for c in columns if c.categories is not None}
+        if categories:  # likewise for a column's fitted categories
+            metadata[CATEGORIES_KEY] = categories
         return {
             "schema_version": self.schema_version,
             "skiln_version": self.skiln_version,
@@ -191,6 +200,12 @@ class BundleManifest:
         unknown = sorted(set(temporal) - {c.name for c in columns})
         if unknown:
             raise ManifestError(f"metadata.{TEMPORAL_KEY} names unknown input columns {unknown}")
+        categories = _obj(
+            f"metadata.{CATEGORIES_KEY}", metadata.get(CATEGORIES_KEY, {}), strict=False
+        )
+        unknown = sorted(set(categories) - {c.name for c in columns})
+        if unknown:
+            raise ManifestError(f"metadata.{CATEGORIES_KEY} names unknown input columns {unknown}")
         columns = [
             ColumnSchema(
                 c.name,
@@ -198,6 +213,12 @@ class BundleManifest:
                 c.nullable,
                 _str(f"metadata.{TEMPORAL_KEY}.{c.name}", temporal[c.name])
                 if c.name in temporal
+                else None,
+                tuple(
+                    _str(f"metadata.{CATEGORIES_KEY}.{c.name}[]", v)
+                    for v in _list(f"metadata.{CATEGORIES_KEY}.{c.name}", categories[c.name])
+                )
+                if c.name in categories
                 else None,
             )
             for c in columns
@@ -497,6 +518,15 @@ MANIFEST_JSON_SCHEMA_V1: dict[str, Any] = {
                     "additionalProperties": {
                         "type": "string",
                         "pattern": TEMPORAL_PATTERN,
+                    },
+                },
+                CATEGORIES_KEY: {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "string"},
                     },
                 },
                 BOUNDARY_KEY: {

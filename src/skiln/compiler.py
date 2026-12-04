@@ -127,6 +127,9 @@ def build(
         diagnostics.append(exc.diagnostic())
         return failed()
 
+    if ctx.categories:  # the runtime rejects labels the source model raises on
+        columns = tuple(replace(c, categories=ctx.categories.get(c.name)) for c in schema.columns)
+        schema = replace(schema, columns=columns)
     if ctx.polars_steps:
         diagnostics += _nan_warning(sample)
     task: Task = (

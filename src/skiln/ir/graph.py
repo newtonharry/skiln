@@ -64,7 +64,7 @@ class IRNode:
 
 # ----------------------------------------------------------------------------- trees
 
-LEQ, LT, GTE, GT, EQ, NEQ = 0, 1, 2, 3, 4, 5
+LEQ, LT, GTE, GT, EQ, NEQ, MEMBER = 0, 1, 2, 3, 4, 5, 6
 PostTransform = Literal["NONE", "LOGISTIC", "SOFTMAX", "PROBIT"]
 Aggregate = Literal["SUM", "AVERAGE"]
 
@@ -78,6 +78,11 @@ class TreeEnsembleSpec:
     to one target. ``nodes_splits``/``leaf_weights`` are float64 or float32 and must
     match the input dtype. ``base_values`` (one per target) are added after aggregation
     and before ``post_transform``.
+
+    A ``MEMBER`` node (``BRANCH_MEMBER``) takes its true branch when the feature equals one
+    of its members. ``membership_values`` lists the members of every ``MEMBER`` node in
+    node order, each node's set followed by one NaN (``ai.onnx.ml:5`` layout); it is
+    ``None`` when there are no ``MEMBER`` nodes.
     """
 
     n_targets: int
@@ -95,6 +100,7 @@ class TreeEnsembleSpec:
     aggregate: Aggregate = "SUM"
     post_transform: PostTransform = "NONE"
     base_values: np.ndarray[Any, Any] | None = None
+    membership_values: np.ndarray[Any, Any] | None = None
 
     @property
     def dtype(self) -> DType:
@@ -119,8 +125,20 @@ class TreeEnsembleSpec:
             raise IRError(f"nodes_splits must be float64/float32, not {self.nodes_splits.dtype}")
         if self.leaf_weights.dtype != self.nodes_splits.dtype:
             raise IRError("leaf_weights and nodes_splits must share one float dtype")
-        if not set(np.unique(self.nodes_modes).tolist()) <= {LEQ, LT, GTE, GT, EQ, NEQ}:
-            raise IRError("nodes_modes must be BRANCH_LEQ/LT/GTE/GT/EQ/NEQ")
+        if not set(np.unique(self.nodes_modes).tolist()) <= {LEQ, LT, GTE, GT, EQ, NEQ, MEMBER}:
+            raise IRError("nodes_modes must be BRANCH_LEQ/LT/GTE/GT/EQ/NEQ/MEMBER")
+        n_member = int((self.nodes_modes == MEMBER).sum())
+        members = self.membership_values
+        if (members is None) != (n_member == 0):
+            raise IRError("membership_values must be set exactly when there are MEMBER nodes")
+        if members is not None:
+            if members.ndim != 1 or members.dtype != self.nodes_splits.dtype:
+                raise IRError("membership_values must be 1-D with the nodes_splits dtype")
+            delimiters = np.flatnonzero(np.isnan(members))
+            if len(delimiters) != n_member or (len(members) and not np.isnan(members[-1])):
+                raise IRError("membership_values needs one trailing NaN per MEMBER node")
+            if (np.diff(delimiters, prepend=-1) < 2).any():
+                raise IRError("every MEMBER node needs at least one member")
         for ids, leafs in (
             (self.nodes_truenodeids, self.nodes_trueleafs),
             (self.nodes_falsenodeids, self.nodes_falseleafs),

@@ -28,10 +28,19 @@ XGBoost and LightGBM are read directly from the fitted booster (never through Tr
   ``base_score`` (a vector in 3.x) is in output space and becomes a margin through the
   objective's link (logit, log or identity; multi-class margins are stored as is). Early
   stopping keeps the trees up to ``best_iteration``. Multi-quantile ``reg:quantileerror``
-  predictions are sorted per row, as XGBoost sorts them (no quantile crossing). Native
-  categorical splits, ``dart`` / ``gblinear`` boosters (and ``gbtree`` with dart dropout
-  parameters), multi-output trees, a non-NaN ``missing`` and sparse input (XGBoost reads
-  an absent entry as missing, the graph sees 0.0) are rejected.
+  predictions are sorted per row, as XGBoost sorts them (no quantile crossing).
+  ``dart`` / ``gblinear`` boosters (and ``gbtree`` with dart dropout parameters),
+  multi-output trees, a non-NaN ``missing`` and sparse input (XGBoost reads an absent
+  entry as missing, the graph sees 0.0) are rejected.
+- **XGBoost native categorical splits** (``enable_categorical=True``, one-hot and
+  partition splits) become ``BRANCH_MEMBER`` nodes: the node's ``categories`` go right
+  (the true branch), every other value left, NaN by ``default_left``. A categorical
+  value ``v`` is category ``int(float32(v))`` for ``0 <= v < 2**24`` and no category
+  (left) otherwise, so the graph floors those columns and maps the rest to -1. String
+  columns (pandas ``Categorical``, Polars ``Enum``) are recoded through the booster's
+  fitted vocabulary (``cats``, XGBoost >= 3.0) and must be raw inputs: XGBoost raises on
+  an unseen label, and so does the serving runtime (``ColumnSchema.categories``).
+  Numeric category labels (recoded by label) are rejected.
 - **LightGBM** (``dump_model()`` with the exact thresholds of ``model_to_string()``):
   ``x <= t`` (``BRANCH_LEQ``) on float64 X with float64 thresholds. LightGBM reads
   ``|x| <= 1e-35`` as 0.0, so thresholds within ``1e-35`` of zero move to just past it.
@@ -44,15 +53,26 @@ XGBoost and LightGBM are read directly from the fitted booster (never through Tr
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 
-from skiln.frontends.frame import Context, Frame, Head, Regression, Unsupported, label_head
-from skiln.ir.graph import LEQ, LT, TreeEnsembleSpec, Value
-from skiln.ir.types import DType
+from skiln.frontends.frame import (
+    ColMeta,
+    Context,
+    Frame,
+    Head,
+    Regression,
+    Unsupported,
+    label_head,
+)
+from skiln.ir.diagnostics import DiagnosticCode
+from skiln.ir.graph import LEQ, LT, MEMBER, TreeEnsembleSpec, Value
+from skiln.ir.types import STRING_NULL, DType
 
 TREE_MODELS = frozenset(
     {
@@ -104,8 +124,14 @@ class _Forest:
         missing_left: np.ndarray[Any, Any],
         leaf_value: np.ndarray[Any, Any],
         target: int,
+        right_sets: Mapping[int, list[int]] | None = None,
     ) -> None:
-        """Add one tree in scikit-learn layout (node 0 is the root, children by index)."""
+        """Add one tree in scikit-learn layout (node 0 is the root, children by index).
+
+        ``right_sets`` maps categorical nodes to the category codes that take the right
+        child (XGBoost's layout); every other value goes left and NaN follows
+        ``missing_left``. They become ``MEMBER`` nodes whose true branch is the right child.
+        """
         is_leaf = is_leaf.astype(bool)
         interior = np.flatnonzero(~is_leaf)
         leaves = np.flatnonzero(is_leaf)
@@ -114,8 +140,8 @@ class _Forest:
             leaf = self.n_leaves
             self._push(
                 featureids=[0], splits=[0.0], truenodeids=[leaf], trueleafs=[1],
-                falsenodeids=[leaf], falseleafs=[1], missing=[0],
-                targetids=[target], weights=[leaf_value[0]],
+                falsenodeids=[leaf], falseleafs=[1], missing=[0], modes=[self.mode],
+                members=np.empty(0), targetids=[target], weights=[leaf_value[0]],
             )  # fmt: skip
             self.n_nodes += 1
             self.n_leaves += 1
@@ -124,16 +150,27 @@ class _Forest:
         node_id[interior] = self.n_nodes + np.arange(len(interior))
         leaf_id = np.full(len(is_leaf), -1, dtype=np.int64)
         leaf_id[leaves] = self.n_leaves + np.arange(len(leaves))
+        sets = right_sets or {}
+        nodes = interior.tolist()
+        cat = np.array([i in sets for i in nodes], dtype=np.bool_)
+        empty = np.array([i in sets and not sets[i] for i in nodes], dtype=np.bool_)
         lc, rc = left[interior].astype(np.int64), right[interior].astype(np.int64)
+        tc, fc = np.where(cat, rc, lc), np.where(cat, lc, rc)
+        missing = missing_left[interior].astype(np.int64)
+        splits = _splits(threshold[interior], self.np_dtype, self.mode)
+        members = [np.append(np.sort(sets[i]), np.nan) for i in nodes if sets.get(i)]
         self.roots.append(int(node_id[0]))
         self._push(
             featureids=feature[interior].astype(np.int64),
-            splits=_splits(threshold[interior], self.np_dtype, self.mode),
-            truenodeids=np.where(is_leaf[lc], leaf_id[lc], node_id[lc]),
-            trueleafs=is_leaf[lc].astype(np.int64),
-            falsenodeids=np.where(is_leaf[rc], leaf_id[rc], node_id[rc]),
-            falseleafs=is_leaf[rc].astype(np.int64),
-            missing=missing_left[interior].astype(np.int64),
+            # ONNX Runtime rejects an empty MEMBER set: an empty right set is x < -inf
+            splits=np.where(cat, np.where(empty, -np.inf, 0.0), splits),
+            modes=np.where(cat, np.where(empty, LT, MEMBER), self.mode),
+            members=np.concatenate([np.empty(0), *members]),
+            truenodeids=np.where(is_leaf[tc], leaf_id[tc], node_id[tc]),
+            trueleafs=is_leaf[tc].astype(np.int64),
+            falsenodeids=np.where(is_leaf[fc], leaf_id[fc], node_id[fc]),
+            falseleafs=is_leaf[fc].astype(np.int64),
+            missing=np.where(cat, 1 - missing, missing),
             targetids=np.full(len(leaves), target, dtype=np.int64),
             weights=leaf_value[leaves],
         )
@@ -142,12 +179,12 @@ class _Forest:
 
     def spec(self) -> TreeEnsembleSpec:
         cat = {k: np.concatenate(v) for k, v in self.parts.items()}
-        n = len(cat["featureids"])
+        members = cat["members"].astype(self.np_dtype)
         return TreeEnsembleSpec(
             n_targets=self.n_targets,
             tree_roots=np.asarray(self.roots, dtype=np.int64),
             nodes_featureids=cat["featureids"].astype(np.int64),
-            nodes_modes=np.full(n, self.mode, dtype=np.uint8),
+            nodes_modes=cat["modes"].astype(np.uint8),
             nodes_splits=cat["splits"].astype(self.np_dtype),
             nodes_truenodeids=cat["truenodeids"].astype(np.int64),
             nodes_trueleafs=cat["trueleafs"].astype(np.int64),
@@ -156,6 +193,7 @@ class _Forest:
             nodes_missing_value_tracks_true=cat["missing"].astype(np.int64),
             leaf_targetids=cat["targetids"].astype(np.int64),
             leaf_weights=cat["weights"].astype(self.np_dtype),
+            membership_values=members if len(members) else None,
         )
 
 
@@ -468,12 +506,6 @@ def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
                 "XGBoost multi-output trees (multi_strategy='multi_output_tree') are not supported",
                 "use multi_strategy='one_output_per_tree'",
             )
-        if any(int(t) != 0 for t in tree["split_type"]):
-            raise Unsupported(
-                "XGBoost native categorical splits are not supported",
-                "encode categories (OneHotEncoder/OrdinalEncoder) and fit with "
-                "enable_categorical=False",
-            )
         left = np.asarray(tree["left_children"], dtype=np.int64)
         values = np.asarray(tree["split_conditions"], dtype=np.float32).astype(np.float64)
         forest.add(
@@ -485,12 +517,23 @@ def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
             missing_left=np.asarray(tree["default_left"], dtype=np.int64),
             leaf_value=values,
             target=int(target),
+            right_sets=xgb_category_sets(tree),
         )
     if not forest.roots:
         raise Unsupported("XGBoost model has no trees")
+    categorical = [t == "c" for t in learner.get("feature_types") or []]
+    if any(categorical) and len(categorical) != frame.width:
+        raise Unsupported(
+            f"XGBoost was fitted on {len(categorical)} features but receives {frame.width}"
+        )
+    vocabularies = xgb_vocabularies(model)  # also rejects numeric category labels
+    if any(d is DType.STRING for d in frame.dtypes):
+        frame = _xgb_string_codes(frame, ctx, categorical, vocabularies)
     x = ctx.matrix(frame)
     if ctx.ftype is DType.FLOAT64:  # XGBoost compares float32 X with float32 thresholds
         x = g.op("Cast", g.op("Cast", x, to=DType.FLOAT32.value), to=DType.FLOAT64.value)
+    if any(categorical):
+        x = _xgb_category_index(ctx, x, categorical)
     raw = g.op("TreeEnsemble", x, spec=forest.spec())
     raw = g.op("Add", raw, g.const(margin.astype(np.float64).astype(_np(ctx.ftype))))
     if not hasattr(est, "classes_"):
@@ -514,6 +557,113 @@ def _xgboost(est: Any, frame: Frame, ctx: Context) -> Head:
 
 def _np(dtype: DType) -> Any:
     return np.float32 if dtype is DType.FLOAT32 else np.float64
+
+
+XGB_MAX_CATEGORY = 2**24
+"""XGBoost reads a categorical value ``v`` as category ``int(v)`` when ``0 <= v < 2**24``
+(after the float32 cast); any other non-NaN value is no category and goes left."""
+
+
+def xgb_category_sets(tree: dict[str, Any]) -> dict[int, list[int]]:
+    """Per categorical split node (``split_type == 1``), the category codes that go right."""
+    split_type = np.asarray(tree.get("split_type", []), dtype=np.int64)
+    sets = {
+        int(node): [int(c) for c in tree["categories"][start : start + size]]
+        for node, start, size in zip(
+            tree.get("categories_nodes", []),
+            tree.get("categories_segments", []),
+            tree.get("categories_sizes", []),
+            strict=True,
+        )
+    }
+    if set(np.flatnonzero(split_type == 1).tolist()) != set(sets):
+        raise Unsupported("XGBoost categorical split nodes do not match their category sets")
+    return sets
+
+
+def xgb_vocabularies(model: dict[str, Any]) -> list[list[str] | None]:
+    """Per feature, the string categories the booster was fitted on (code = position), or
+    ``None`` for a feature without a string vocabulary (``cats.enc``, XGBoost >= 3.0)."""
+    cats = model["learner"]["gradient_booster"]["model"].get("cats") or {}
+    out: list[list[str] | None] = []
+    for j, entry in enumerate(cats.get("enc", [])):
+        offsets, values = entry.get("offsets", []), entry.get("values", [])
+        if "offsets" not in entry and values:
+            raise Unsupported(
+                f"XGBoost feature {j} was fitted on numeric category labels (e.g. a pandas "
+                "Categorical of numbers), which XGBoost recodes by label",
+                "use string categories, or integer codes in a float column with "
+                "feature_types=['c', ...]",
+            )
+        raw = bytes(v & 0xFF for v in values)
+        out.append([raw[a:b].decode("utf-8") for a, b in itertools.pairwise(offsets)] or None)
+    return out
+
+
+def _raw_string_source(meta: ColMeta | None) -> str | None:
+    """The raw input column a string column is, unchanged (``None`` if it is derived)."""
+    ingress = None if meta is None or meta.fold is not None else meta.ingress
+    return ingress.source if ingress is not None and not ingress.ops else None
+
+
+def _xgb_string_codes(
+    frame: Frame, ctx: Context, categorical: list[bool], vocabularies: list[list[str] | None]
+) -> Frame:
+    """String categorical columns as XGBoost's float codes (null: NaN). XGBoost raises on a
+    label outside its fitted categories, so those columns get a strict vocabulary at the
+    serving boundary (``ColumnSchema.categories``)."""
+    g = ctx.graph
+    parts = []
+    for j, (dtype, meta) in enumerate(zip(frame.dtypes, frame.metas, strict=True)):
+        column = ctx.select(frame, [j])
+        if dtype is not DType.STRING or not (categorical and categorical[j]):
+            parts.append(column)  # a string here reaches ctx.matrix, which rejects it
+            continue
+        source = _raw_string_source(meta)
+        vocab = vocabularies[j] if j < len(vocabularies) else None
+        if vocab is None or source is None:
+            raise Unsupported(
+                f"XGBoost categorical column {frame.names[j]!r} "
+                + ("has no fitted vocabulary in the booster (XGBoost < 3.0)" if vocab is None
+                   else "is not a raw input column, so its fitted categories cannot be "
+                   "enforced at the serving boundary"),
+                "pass the categorical column to the model unchanged (pandas Categorical or "
+                "Polars Enum) with XGBoost >= 3.0, or encode it (OrdinalEncoder) and fit with "
+                "feature_types=['c', ...]",
+            )  # fmt: skip
+        if STRING_NULL in vocab:
+            raise Unsupported(
+                f"category {STRING_NULL!r} is skiln's reserved null token",
+                "rename that category before fitting",
+                DiagnosticCode.SCHEMA_ERROR,
+            )
+        ctx.require_categories(source, tuple(vocab))
+        codes = g.op(
+            "LabelEncoder",
+            column.blocks[0].value,
+            keys=np.array(vocab, dtype=object),
+            values=np.arange(len(vocab), dtype=np.float64),
+            default=math.nan,
+        )
+        if ctx.ftype is not DType.FLOAT64:
+            codes = g.op("Cast", codes, to=ctx.ftype.value)
+        parts.append(ctx.block(codes, [frame.names[j]], True))
+    return Frame.concat(parts)
+
+
+def _xgb_category_index(ctx: Context, x: Value, categorical: list[bool]) -> Value:
+    """Categorical columns of float32-valued ``x`` as XGBoost reads them: ``floor(v)`` for
+    ``0 <= v < 2**24``, NaN kept (``default_left``), anything else -1 (no category: left).
+    ONNX Runtime may truncate an input to match a member, so only whole numbers reach it."""
+    g = ctx.graph
+    cols = g.const(np.array(categorical, dtype=bool))
+    outside = g.op(
+        "Or",
+        g.op("Less", x, g.scalar(0.0, ctx.ftype)),
+        g.op("GreaterOrEqual", x, g.scalar(float(XGB_MAX_CATEGORY), ctx.ftype)),
+    )
+    index = g.op("Where", outside, g.scalar(-1.0, ctx.ftype), g.op("Floor", x))
+    return g.op("Where", cols, index, x)
 
 
 # ============================================================================ LightGBM

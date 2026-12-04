@@ -90,6 +90,10 @@ class ColumnSchema:
     ``INT64_MIN`` (NumPy's ``NaT``). The serving runtime converts datetime64 arrays,
     Python ``datetime``/``date`` objects and pandas/polars datetime columns.
     """
+    categories: tuple[str, ...] | None = None
+    """A string input whose non-null values must be one of these labels: the model raises
+    on any other label at prediction time (XGBoost's native categorical columns), so the
+    serving runtime rejects it too instead of predicting."""
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -98,6 +102,14 @@ class ColumnSchema:
             parse_temporal(self.temporal)
             if self.dtype is not DType.INT64:
                 raise ValueError("a temporal column must have dtype int64")
+        if self.categories is not None:
+            cats = self.categories
+            if self.dtype is not DType.STRING or not cats:
+                raise ValueError("categories need a string column and at least one label")
+            if not all(isinstance(c, str) for c in cats) or len(set(cats)) != len(cats):
+                raise ValueError("categories must be unique strings")
+            if STRING_NULL in cats:
+                raise ValueError("categories may not contain skiln's reserved null token")
 
 
 @dataclass(frozen=True)

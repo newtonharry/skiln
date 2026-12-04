@@ -674,6 +674,32 @@ def _ordinal(est: Any, frame: Frame, ctx: Context) -> Frame:
     return Frame.concat(parts)
 
 
+def _target_encoder(est: Any, frame: Frame, ctx: Context) -> Frame:
+    """``TargetEncoder.transform`` (not the cross-fitted ``fit_transform``): each category's
+    full-data ``encodings_`` entry; unknown categories, and missing values unless missing
+    was a fitted category, become ``target_mean_``."""
+    g = ctx.graph
+    if est.target_type_ not in ("continuous", "binary"):
+        raise Unsupported(
+            f"TargetEncoder with target_type_={est.target_type_!r} is not supported "
+            "(multiclass encodes one column per class)",
+            "fit a continuous or binary target, or encode the column with OneHotEncoder",
+        )
+    mean = float(est.target_mean_)
+    parts = []
+    metas = frame.metas
+    for i, ((column, dtype), cats, enc) in enumerate(
+        zip(ctx.columns(frame), est.categories_, est.encodings_, strict=True)
+    ):
+        keys, _ = _category_keys(np.asarray(cats), dtype)
+        values = np.asarray(enc, dtype=np.float64)
+        encoded = _encode_lookup(ctx, column, dtype, keys, values, mean, metas[i])
+        if ctx.ftype is not DType.FLOAT64:
+            encoded = g.op("Cast", encoded, to=ctx.ftype.value)
+        parts.append(ctx.block(encoded, [frame.names[i]], False))
+    return Frame.concat(parts)
+
+
 # ---------------------------------------------------------------------------- numeric
 
 
@@ -894,6 +920,7 @@ _TRANSFORMERS: dict[str, Transformer] = {
     "MissingIndicator": _missing_indicator,
     "OneHotEncoder": _one_hot,
     "OrdinalEncoder": _ordinal,
+    "TargetEncoder": _target_encoder,
     "KBinsDiscretizer": _kbins,
     "PolynomialFeatures": _polynomial,
     "PowerTransformer": _power,
